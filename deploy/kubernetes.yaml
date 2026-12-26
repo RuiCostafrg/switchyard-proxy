@@ -16,6 +16,9 @@ spec:
       labels:
         app: switchyard
     spec:
+      nodeSelector:
+        kubernetes.io/os: linux
+        kubernetes.io/arch: amd64
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
@@ -23,7 +26,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: proxy
-          image: ghcr.io/ruicostafrg/switchyard-proxy:replace-with-commit
+          image: ghcr.io/ruicostafrg/switchyard-proxy@sha256:1e360f8b01cb6369e7a93e7af110a18ff4c0ab9a4de9fc13caa84f2d759a6226
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
