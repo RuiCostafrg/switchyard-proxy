@@ -36,6 +36,7 @@ SERVICE_A and SERVICE_B must be HTTP(S) origins without credentials or paths. LI
 | Setting | Default | Meaning |
 | --- | ---: | --- |
 | TIMEOUT_MS | 10000 | Upstream deadline including response transfer |
+| UPLOAD_TIMEOUT_MS | unset | Optional positive deadline in milliseconds for reading the entire request body after headers. Progress does not reset it. Expiry returns 408 and frees the request slot without forwarding. Allow enough time for legitimate slow clients to upload the largest accepted body. |
 | MAX_BODY_BYTES | 1048576 | Buffered request limit, excess returns 413 |
 | MAX_REQUESTS | 64 | Concurrent handlers through upstream headers, excess returns 503 |
 | MAX_SHADOWS | 16 | In-flight mirrors per replica, excess dropped |

@@ -22,6 +22,7 @@ struct App {
     captures: Arc<Semaphore>,
     requests: Semaphore,
     limit: usize,
+    upload_timeout: Option<Duration>,
 }
 
 fn setting(name: &str, fallback: &str) -> String {
@@ -149,13 +150,19 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Result<Response, St
         .map(str::to_owned)
         .unwrap_or_else(|| format!("{:032x}", rand::random::<u128>()));
     parts.headers.insert("x-request-id", id.parse().unwrap());
+    let read = to_bytes(body, app.limit);
+    let body = match app.upload_timeout {
+        Some(duration) => tokio::time::timeout(duration, read)
+            .await
+            .map_err(|_| StatusCode::REQUEST_TIMEOUT)?,
+        None => read.await,
+    }
+    .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
     let call = Call {
         method: parts.method,
         target: parts.uri.path_and_query().unwrap().to_string(),
         headers: parts.headers,
-        body: to_bytes(body, app.limit)
-            .await
-            .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?,
+        body,
     };
     if policy.mirror(call.method.as_str(), app.writes)
         && let Ok(slot) = app.shadows.clone().try_acquire_owned()
@@ -236,6 +243,12 @@ async fn main() {
         captures: Arc::new(Semaphore::new(number("MAX_CAPTURES", 16))),
         requests: Semaphore::new(number("MAX_REQUESTS", 64)),
         limit: number("MAX_BODY_BYTES", 1048576),
+        upload_timeout: env::var("UPLOAD_TIMEOUT_MS").ok().map(|value| {
+            let ms = value
+                .parse::<std::num::NonZeroU64>()
+                .expect("UPLOAD_TIMEOUT_MS must be a positive integer");
+            Duration::from_millis(ms.get())
+        }),
     };
     let listener = tokio::net::TcpListener::bind(setting("LISTEN", "0.0.0.0:8080"))
         .await
