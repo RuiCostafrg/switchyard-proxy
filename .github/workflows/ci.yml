@@ -36,3 +36,5 @@ jobs:
       - run: cargo +1.95 test --locked
       - run: cargo llvm-cov --locked --lib --fail-under-lines 95
       - run: cargo mutants --file src/lib.rs --timeout 60 -- --lib
+      - run: cargo +stable build --locked && python3 tests/e2e.py
+      - run: cargo +1.95 build --locked && python3 tests/e2e.py
