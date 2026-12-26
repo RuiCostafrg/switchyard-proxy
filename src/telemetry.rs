@@ -34,6 +34,7 @@ impl Fields {
 }
 
 pub struct Export {
+    hop: String,
     access_fields: Fields,
     capture_fields: Fields,
     client: Client,
@@ -50,13 +51,23 @@ fn endpoint(key: &str) -> Option<Url> {
 impl Export {
     pub fn new() -> Self {
         Self {
+            hop: setting("PROXY_NAME", "edge"),
             access_fields: Fields::read(
                 "LOG_FIELDS",
-                &["route", "upstream", "shadow", "status", "duration_ms"],
+                &[
+                    "route",
+                    "upstream",
+                    "shadow",
+                    "status",
+                    "duration_ms",
+                    "hop",
+                ],
             ),
             capture_fields: Fields::read(
                 "CAPTURE_FIELDS",
                 &[
+                    "request_id",
+                    "hop",
                     "version",
                     "upstream",
                     "method",
@@ -115,7 +126,7 @@ impl Export {
     ) {
         let ms = start.elapsed().as_secs_f64() * 1000.;
         let service = ["A", "B"][index];
-        let event = json!({"route":route,"upstream":service,"shadow":shadow,"status":status,"duration_ms":ms});
+        let event = json!({"hop":self.hop,"route":route,"upstream":service,"shadow":shadow,"status":status,"duration_ms":ms});
         if access.allows(status, rand::random_range(0..100)) {
             let event = self.access_fields.apply(event);
             println!("{event}");
@@ -125,6 +136,7 @@ impl Export {
             return;
         }
         let attrs: Vec<_> = [
+            ("hop", self.hop.clone()),
             ("route", route.to_owned()),
             ("upstream", service.into()),
             ("shadow", shadow.to_string()),
@@ -154,7 +166,7 @@ impl Export {
         self.post(
             &self.capture,
             self.capture_fields.apply(json!({
-                "version":1,"upstream":(["A","B"][index]),"method":call.method.as_str(),
+                "request_id":call.headers["x-request-id"].to_str().unwrap(),"hop":self.hop,"version":1,"upstream":(["A","B"][index]),"method":call.method.as_str(),
                 "target":call.target,"request_type":content_type(&call.headers),
                 "request_base64":STANDARD.encode(&call.body),"status":status.as_u16(),
                 "response_type":content_type(headers),"response_base64":STANDARD.encode(body)

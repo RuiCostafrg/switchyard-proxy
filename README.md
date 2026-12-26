@@ -85,3 +85,27 @@ export CAPTURE_FIELDS='{"status":"code","method":"verb","response_base64":"resul
 ```
 
 Field maps are global allowlists from canonical keys to unique output names. Unset means all fields. LOG_FIELDS accepts route, upstream, shadow, status, duration_ms. CAPTURE_FIELDS accepts version, upstream, method, target, request_type, request_base64, status, response_type, response_base64. Omitted keys are never sent. This controls top-level fields, not redaction inside encoded bodies. Avoid indexing raw bodies in Elasticsearch. Send full fixtures to restricted object storage via a receiver if replay is required.
+
+## Capture both sides of a dependency
+
+Use two deployments of the same image. Each pair of SERVICE_A and SERVICE_B denotes two versions of one API. The application still decides when to call its dependency.
+
+```text
+Internet -> ingress -> edge proxy -> checkout -> tax proxy -> tax API
+                         |                         |
+                         +------ fixture sink -----+
+```
+
+| Variable | Edge deployment | Internal deployment |
+|---|---|---|
+| PROXY_NAME | edge | tax |
+| SERVICE_A | http://checkout:8080 | http://tax:8080 |
+| SERVICE_B | http://checkout-next:8080 | http://tax:8080 |
+| TRUST_REQUEST_ID | false | true |
+| DEFAULT_POLICY | {"capture":true} | {"capture":true} |
+
+Use distinct Kubernetes names, selectors and HPA targets for each copy. Point checkout's tax base URL at the internal proxy Service. Configure CAPTURE_URL on both. Reusing the same origin in both slots is fine with shadow off. Never enable mirroring for identical destinations.
+
+The edge replaces X-Request-ID with a random ID. Checkout must propagate that header on outbound calls. Enable TRUST_REQUEST_ID only on private hops restricted to trusted callers. An absent or invalid ID creates a new one. Keep request_id and hop in CAPTURE_FIELDS. LOG_FIELDS also supports hop. IDs never become metric labels.
+
+Group fixtures by request_id, replay the edge request against isolated checkout-next, and stub tax using the matching inner method, target, request and recorded response. For complete pairs record both hops at 100 percent in a controlled test window. Independent failure filters can omit successful dependency calls even when checkout fails. Delivery is best effort. Repeated indistinguishable calls and concurrent retries need application-level ordering information. Isolate shadow workloads so they cannot trigger real dependency writes.
