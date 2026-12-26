@@ -31,7 +31,14 @@ class Dummy(BaseHTTPRequestHandler):
         self.send_header("X-Remove", "bad")
         self.send_header("Set-Cookie", "a=1")
         self.send_header("Set-Cookie", "b=2")
+        if self.path == "/truncated":
+            self.send_header("Content-Length", "10")
         self.end_headers()
+        if self.path == "/stream":
+            self.wfile.write(b"A")
+            assert finish_stream.wait(5)
+            self.wfile.write(b"B")
+            return
         try:
             self.wfile.write(name.encode() + body)
         except BrokenPipeError:
@@ -237,6 +244,44 @@ with proxy({"capture":True}, SERVICE_A=b, TRUST_REQUEST_ID="true", PROXY_NAME="t
         assert base64.b64decode(pair["tax"]["response_base64"])==b"B42"
         assert base64.b64decode(pair["edge"]["response_base64"])==b"AB42"
 print("PASS edge -> A -> dependency proxy -> B paired replay fixtures")
+
+def recordings():
+    return [json.loads(e[3]) for e in events if e[0] == "collector"]
+
+
+for fields, expected in [
+    ({"status":"rc"}, {"rc":200}),
+    ({"request_base64":"in"}, {"in":"AA=="}),
+    ({"response_base64":"out"}, {"out":"QQA="}),
+]:
+    with proxy({"capture":True}, CAPTURE_URL=collector+"/records",
+               CAPTURE_FIELDS=json.dumps(fields), MAX_BODY_BYTES="2") as call:
+        assert call("/large", "POST", b"xx")[1] == b"Axx"
+        assert call("/exact", "POST", b"\x00")[1] == b"A\x00"
+        eventually(lambda: recordings() == [expected])
+print("PASS metadata and one-sided capture aliases at the response limit")
+
+finish_stream = threading.Event()
+with proxy({"capture":True}, CAPTURE_URL=collector+"/records",
+           CAPTURE_FIELDS='{"target":"path"}', MAX_CAPTURES="1") as call:
+    try:
+        call("/truncated")
+        raise AssertionError("expected an incomplete response")
+    except (http.client.IncompleteRead, http.client.RemoteDisconnected):
+        pass
+    conn = http.client.HTTPConnection(call.address, timeout=3)
+    conn.request("GET", "/stream")
+    res = conn.getresponse()
+    try:
+        assert res.read(1) == b"A"
+        assert call("/busy")[1] == b"A"
+        assert not recordings()
+    finally:
+        finish_stream.set()
+    assert res.read() == b"B"
+    conn.close()
+    eventually(lambda: recordings() == [{"path":"/stream"}])
+print("PASS metadata capture waits for EOF, holds capacity and skips broken streams")
 
 def fill_pipe(wr):
     os.set_blocking(wr, False)

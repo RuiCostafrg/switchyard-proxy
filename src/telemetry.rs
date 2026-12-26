@@ -25,6 +25,10 @@ impl Fields {
         );
         Self(Some(map))
     }
+    fn includes(&self, key: &str) -> bool {
+        self.0.as_ref().is_none_or(|map| map.contains_key(key))
+    }
+
     fn apply(&self, mut event: Value) -> Value {
         let Some(map) = &self.0 else { return event };
         Value::Object(
@@ -194,8 +198,8 @@ impl Export {
             self.capture_fields.apply(json!({
                 "request_id":call.headers["x-request-id"].to_str().unwrap(),"hop":self.hop,"version":1,"upstream":(["A","B"][index]),"method":call.method.as_str(),
                 "target":call.target,"request_type":content_type(&call.headers),
-                "request_base64":STANDARD.encode(&call.body),"status":status.as_u16(),
-                "response_type":content_type(headers),"response_base64":STANDARD.encode(body)
+                "request_base64":self.capture_fields.includes("request_base64").then(|| STANDARD.encode(&call.body)),"status":status.as_u16(),
+                "response_type":content_type(headers),"response_base64":self.capture_fields.includes("response_base64").then(|| STANDARD.encode(body))
             })),
         );
     }
@@ -207,13 +211,19 @@ fn content_type(headers: &HeaderMap) -> Option<&str> {
 pub fn capture_stream(
     res: reqwest::Response,
     app: Arc<App>,
-    call: Call,
+    mut call: Call,
     index: usize,
     slot: tokio::sync::OwnedSemaphorePermit,
 ) -> Body {
     let headers = res.headers().clone();
     let status = res.status();
-    let state = (res, Some(Vec::new()), app, call, slot);
+    let fields = &app.export.capture_fields;
+    if !fields.includes("request_base64") {
+        call.body = Bytes::new();
+    }
+    let keep_response = fields.includes("response_base64");
+    // All recordings must fit the limit, even when the response bytes are omitted.
+    let state = (res, Some((app.limit, Vec::new())), app, call, slot);
     Body::from_stream(futures_util::stream::unfold(
         state,
         move |(mut res, mut data, app, call, slot)| {
@@ -221,9 +231,12 @@ pub fn capture_stream(
             async move {
                 match res.chunk().await {
                     Ok(Some(chunk)) => {
-                        if let Some(buf) = &mut data {
-                            if buf.len() + chunk.len() <= app.limit {
-                                buf.extend_from_slice(&chunk);
+                        if let Some((remaining, buf)) = &mut data {
+                            if chunk.len() <= *remaining {
+                                *remaining -= chunk.len();
+                                if keep_response {
+                                    buf.extend_from_slice(&chunk);
+                                }
                             } else {
                                 data = None;
                             }
@@ -231,7 +244,7 @@ pub fn capture_stream(
                         Some((Ok(chunk), (res, data, app, call, slot)))
                     }
                     Ok(None) => {
-                        if let Some(buf) = data {
+                        if let Some((_, buf)) = data {
                             app.export.record(&call, index, status, &headers, &buf);
                         }
                         None
