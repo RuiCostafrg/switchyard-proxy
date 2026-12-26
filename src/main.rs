@@ -210,8 +210,9 @@ async fn shutdown() {
 }
 #[tokio::main]
 async fn main() {
+    let (stdout, drained) = telemetry::stdout_writer();
     let app = App {
-        export: telemetry::Export::new(),
+        export: telemetry::Export::new(stdout),
         routes: Routes::parse(&setting("DEFAULT_POLICY", "{}"), &setting("ROUTES", "[]"))
             .expect("invalid routing"),
         upstream: [origin("SERVICE_A"), origin("SERVICE_B")],
@@ -236,6 +237,7 @@ async fn main() {
         .with_graceful_shutdown(shutdown())
         .await
         .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(1), drained).await;
 }
 fn status(result: &Result<reqwest::Response, StatusCode>) -> u16 {
     match result {

@@ -1,6 +1,8 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
+use std::io::Write;
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Default)]
@@ -33,7 +35,25 @@ impl Fields {
     }
 }
 
+// Keep blocking pipe writes off Tokio, including its blocking pool, which
+// runtime shutdown would otherwise wait for indefinitely.
+pub fn stdout_writer() -> (SyncSender<String>, tokio::sync::oneshot::Receiver<()>) {
+    let (tx, rx) = sync_channel::<String>(256);
+    let (done, drained) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let mut out = std::io::stdout().lock();
+        for line in rx {
+            if out.write_all(line.as_bytes()).is_err() {
+                break;
+            }
+        }
+        let _ = done.send(());
+    });
+    (tx, drained)
+}
+
 pub struct Export {
+    stdout: SyncSender<String>,
     hop: String,
     access_fields: Fields,
     capture_fields: Fields,
@@ -49,8 +69,9 @@ fn endpoint(key: &str) -> Option<Url> {
 }
 
 impl Export {
-    pub fn new() -> Self {
+    pub fn new(stdout: SyncSender<String>) -> Self {
         Self {
+            stdout,
             hop: setting("PROXY_NAME", "edge"),
             access_fields: Fields::read(
                 "LOG_FIELDS",
@@ -129,7 +150,8 @@ impl Export {
         let event = json!({"hop":self.hop,"route":route,"upstream":service,"shadow":shadow,"status":status,"duration_ms":ms});
         if access.allows(status, rand::random_range(0..100)) {
             let event = self.access_fields.apply(event);
-            println!("{event}");
+            // Drop the newest stdout line on saturation or disconnection.
+            let _ = self.stdout.try_send(format!("{event}\n"));
             self.post(&self.logs, event);
         }
         if self.metrics.is_none() {
