@@ -128,3 +128,43 @@ with proxy(SERVICE_A="http://127.0.0.1:1") as call:
 with proxy() as call:
     assert call()[1] == b"A" and len(events)==1
 print("PASS global canary, timeout, size limit, upstream failure and restart reset")
+
+import base64
+
+with proxy(routes=[{"path":"/fixture","policy":{"capture":True,"shadow":True}}],
+           OTEL_EXPORTER_OTLP_ENDPOINT=collector, FLUENT_BIT_URL=collector+"/logs",
+           CAPTURE_URL=collector+"/fixtures") as call:
+    assert call("/fixture?q=one",body=b"\xff")[1]==b"A\xff"
+    eventually(lambda: len(events)>=7)
+    exports=[(p, json.loads(body)) for name,p,_,body in events if name=="collector"]
+    logs=[e for p,e in exports if p=="/logs"]
+    assert {e["upstream"] for e in logs}=={"A","B"}
+    assert {e["shadow"] for e in logs}=={True,False}
+    assert "secret" not in str(exports) and "q=one" not in str(logs)
+    metrics=[e for p,e in exports if p=="/v1/metrics"]
+    assert len(metrics)==2
+    for m in metrics:
+        hist=m["resourceMetrics"][0]["scopeMetrics"][0]["metrics"][0]["histogram"]
+        assert hist["dataPoints"][0]["count"]=="1"
+    fixture,=[e for p,e in exports if p=="/fixtures"]
+    assert fixture["target"]=="/fixture?q=one"
+    assert base64.b64decode(fixture["request_base64"])==b"\xff"
+    assert base64.b64decode(fixture["response_base64"])==b"A\xff"
+    assert call(fixture["target"],fixture["method"],base64.b64decode(fixture["request_base64"]))[1]==b"A\xff"
+    eventually(lambda: len(events)==14)
+with proxy(CAPTURE_URL=collector+"/fixtures") as call:
+    assert call("/fixture")[1]==b"A"
+    time.sleep(.1)
+    assert len(events)==1
+print("PASS OTLP JSON, Fluent Bit HTTP, scoped capture, fixture replay and capture reset")
+
+with proxy({"capture":True}, CAPTURE_URL=collector+"/fixtures", MAX_BODY_BYTES="2") as call:
+    assert call("/large", "POST", b"xx")[1] == b"Axx"
+    assert call("/small")[1] == b"A"
+    eventually(lambda: len(events)>=3)
+    time.sleep(.1)
+    records=[json.loads(e[3]) for e in events if e[0]=="collector"]
+    assert [r["target"] for r in records]==["/small"]
+with proxy({"capture":True}, CAPTURE_URL="http://127.0.0.1:1") as call:
+    assert call()[1]==b"A"
+print("PASS global capture, oversize skip and collector outage isolation")

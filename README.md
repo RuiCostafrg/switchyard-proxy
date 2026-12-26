@@ -41,3 +41,13 @@ SERVICE_A and SERVICE_B must be HTTP(S) origins without credentials or paths. LI
 | MAX_SHADOWS | 16 | In-flight mirrors per replica, excess dropped |
 
 Responses stream to clients. No automatic failover or redirect following. A failed upstream returns 502, a timeout before headers returns 504. After headers a failed stream terminates. Use an ingress with client timeouts and connection limits. WebSockets, CONNECT, trailers, streaming uploads and URLs requiring normalization are unsupported. Rules use the encoded path and are not an authorization boundary.
+
+## Observability and replay
+
+JSON access events go to stdout. Set FLUENT_BIT_URL to a Fluent Bit HTTP input URL (including its tag path). Set OTEL_EXPORTER_OTLP_ENDPOINT to an OTLP/HTTP base URL such as http://otel-collector:4318. The proxy posts JSON delta histogram points to /v1/metrics. Use the count and sum of switchyard.upstream.duration for throughput and average time to upstream headers in milliseconds. Dimensions are configured route, upstream, status and shadow. This first version emits one observation per call without aggregation or tracing. Compare A and B over a time window. Rejected client requests and stream errors after headers are outside these measurements.
+
+For fixture recording, configure CAPTURE_URL to a trusted external HTTP JSON receiver AND set capture to true in selected policies. This is application-level reverse proxy recording after ingress TLS termination. No certificate interception is required. Only completed primary exchanges within MAX_BODY_BYTES per body are eligible. No local spool or persistent volume. Store records off-cluster via the receiver, with encryption, retention limits and restricted access.
+
+**Sensitive data**. The fixture contains the raw path and query, method, request and response media types, status, upstream and both bodies as Base64. Base64 provides no secrecy. Cookies and authorization headers are omitted. Tokens or personal information inside URLs or bodies remain intact. Enable only on approved routes with sanitized data. Use HTTPS and restrict egress. Never replay unsafe methods into live systems. Replay against an isolated service with fresh credentials, comparing the recorded status and decoded response. See tests/e2e.py for a working example.
+
+MAX_CAPTURES (16) limits concurrent recording streams. MAX_EXPORTS (32) limits concurrent HTTP deliveries with a three-second timeout. Delivery is best effort. Saturation, shutdown, disconnection, oversized responses or receiver errors can lose records. Capacity-plan memory for buffered requests, shadow copies, recordings and encoded exports. Monitor receiver health and stderr.

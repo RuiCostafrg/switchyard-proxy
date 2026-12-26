@@ -1,3 +1,4 @@
+mod telemetry;
 use axum::{
     Router,
     body::{Body, Bytes, to_bytes},
@@ -11,11 +12,13 @@ use switchyard_proxy::Routes;
 use tokio::sync::Semaphore;
 
 struct App {
+    export: telemetry::Export,
     routes: Routes,
     upstream: [String; 2],
     client: Client,
     writes: bool,
     shadows: Arc<Semaphore>,
+    captures: Arc<Semaphore>,
     requests: Semaphore,
     limit: usize,
 }
@@ -111,7 +114,7 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Result<Response, St
     {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let (_, policy) = app.routes.select(parts.method.as_str(), parts.uri.path());
+    let (route, policy) = app.routes.select(parts.method.as_str(), parts.uri.path());
     let index = usize::from(policy.use_b(rand::random_range(0..100)));
     clean(&mut parts.headers);
     for h in [
@@ -137,22 +140,38 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Result<Response, St
     if policy.mirror(call.method.as_str(), app.writes)
         && let Ok(slot) = app.shadows.clone().try_acquire_owned()
     {
+        let route = route.to_owned();
         let mut copy = call.clone();
         copy.headers
             .insert("x-switchyard-shadow", "1".parse().unwrap());
         let app = app.clone();
         tokio::spawn(async move {
             let _slot = slot;
-            if let Ok(mut res) = send(&app, copy, 1 - index).await {
+            let start = std::time::Instant::now();
+            let result = send(&app, copy, 1 - index).await;
+            app.export
+                .observe(&route, 1 - index, true, status(&result), start);
+            if let Ok(mut res) = result {
                 while let Ok(Some(_)) = res.chunk().await {}
             }
         });
     }
-    let mut res = send(&app, call, index).await?;
+    let start = std::time::Instant::now();
+    let result = send(&app, call.clone(), index).await;
+    app.export
+        .observe(route, index, false, status(&result), start);
+    let mut res = result?;
     clean(res.headers_mut());
     let mut response = res.status().into_response();
-    *response.headers_mut() = std::mem::take(res.headers_mut());
-    *response.body_mut() = Body::from_stream(res.bytes_stream());
+    *response.headers_mut() = res.headers().clone();
+    *response.body_mut() = if policy.capture
+        && app.export.capture.is_some()
+        && let Ok(slot) = app.captures.clone().try_acquire_owned()
+    {
+        telemetry::capture_stream(res, app.clone(), call, index, slot)
+    } else {
+        Body::from_stream(res.bytes_stream())
+    };
     Ok(response)
 }
 
@@ -169,6 +188,7 @@ async fn shutdown() {
 #[tokio::main]
 async fn main() {
     let app = App {
+        export: telemetry::Export::new(),
         routes: Routes::parse(&setting("DEFAULT_POLICY", "{}"), &setting("ROUTES", "[]"))
             .expect("invalid routing"),
         upstream: [origin("SERVICE_A"), origin("SERVICE_B")],
@@ -180,6 +200,7 @@ async fn main() {
             .build()
             .unwrap(),
         shadows: Arc::new(Semaphore::new(number("MAX_SHADOWS", 16))),
+        captures: Arc::new(Semaphore::new(number("MAX_CAPTURES", 16))),
         requests: Semaphore::new(number("MAX_REQUESTS", 64)),
         limit: number("MAX_BODY_BYTES", 1048576),
     };
@@ -191,4 +212,11 @@ async fn main() {
         .with_graceful_shutdown(shutdown())
         .await
         .unwrap();
+}
+fn status(result: &Result<reqwest::Response, StatusCode>) -> u16 {
+    match result {
+        Ok(res) => res.status(),
+        Err(code) => *code,
+    }
+    .as_u16()
 }
