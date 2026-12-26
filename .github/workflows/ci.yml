@@ -19,6 +19,7 @@ jobs:
       - run: cargo +${{ matrix.rust }} test --locked
       - if: matrix.rust == 'stable'
         run: cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo +${{ matrix.rust }} build --locked && python3 tests/e2e.py
   platform-behavior:
     runs-on: ${{ matrix.os }}
     strategy:

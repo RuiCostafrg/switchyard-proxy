@@ -1,0 +1,194 @@
+use axum::{
+    Router,
+    body::{Body, Bytes, to_bytes},
+    extract::{Request, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+};
+use reqwest::{Client, Url};
+use std::{env, sync::Arc, time::Duration};
+use switchyard_proxy::Routes;
+use tokio::sync::Semaphore;
+
+struct App {
+    routes: Routes,
+    upstream: [String; 2],
+    client: Client,
+    writes: bool,
+    shadows: Arc<Semaphore>,
+    requests: Semaphore,
+    limit: usize,
+}
+
+fn setting(name: &str, fallback: &str) -> String {
+    env::var(name).unwrap_or_else(|_| fallback.to_owned())
+}
+fn number(name: &str, fallback: usize) -> usize {
+    let n = setting(name, &fallback.to_string())
+        .parse()
+        .expect("expected positive integer");
+    assert!(n > 0, "{name} must be positive");
+    n
+}
+fn url(name: &str) -> Url {
+    let u = Url::parse(&env::var(name).unwrap_or_default())
+        .unwrap_or_else(|_| panic!("invalid {name}"));
+    assert!(
+        matches!(u.scheme(), "http" | "https")
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.fragment().is_none(),
+        "invalid {name}"
+    );
+    u
+}
+fn origin(name: &str) -> String {
+    let u = url(name);
+    assert!(u.path() == "/" && u.query().is_none(), "expected origin");
+    u.origin().ascii_serialization()
+}
+fn clean(h: &mut HeaderMap) {
+    let extra: Vec<_> = h
+        .get_all("connection")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(|s| s.trim().to_owned())
+        .collect();
+    for key in extra {
+        h.remove(key);
+    }
+    for key in [
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ] {
+        h.remove(key);
+    }
+}
+#[derive(Clone)]
+struct Call {
+    method: axum::http::Method,
+    target: String,
+    headers: HeaderMap,
+    body: Bytes,
+}
+async fn send(app: &App, call: Call, index: usize) -> Result<reqwest::Response, StatusCode> {
+    let target = format!("{}{}", app.upstream[index], call.target);
+    let u = Url::parse(&target).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if u.as_str() != target {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    app.client
+        .request(call.method, u)
+        .headers(call.headers)
+        .body(call.body)
+        .send()
+        .await
+        .map_err(|e| {
+            if e.is_timeout() {
+                StatusCode::GATEWAY_TIMEOUT
+            } else {
+                StatusCode::BAD_GATEWAY
+            }
+        })
+}
+async fn proxy(State(app): State<Arc<App>>, req: Request) -> Result<Response, StatusCode> {
+    let _slot = app
+        .requests
+        .try_acquire()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let (mut parts, body) = req.into_parts();
+    if parts.method == "CONNECT"
+        || parts.headers.contains_key("upgrade")
+        || !parts.uri.path().starts_with('/')
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let (_, policy) = app.routes.select(parts.method.as_str(), parts.uri.path());
+    let index = usize::from(policy.use_b(rand::random_range(0..100)));
+    clean(&mut parts.headers);
+    for h in [
+        "host",
+        "content-length",
+        "expect",
+        "forwarded",
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+        "x-switchyard-shadow",
+    ] {
+        parts.headers.remove(h);
+    }
+    let call = Call {
+        method: parts.method,
+        target: parts.uri.path_and_query().unwrap().to_string(),
+        headers: parts.headers,
+        body: to_bytes(body, app.limit)
+            .await
+            .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?,
+    };
+    if policy.mirror(call.method.as_str(), app.writes)
+        && let Ok(slot) = app.shadows.clone().try_acquire_owned()
+    {
+        let mut copy = call.clone();
+        copy.headers
+            .insert("x-switchyard-shadow", "1".parse().unwrap());
+        let app = app.clone();
+        tokio::spawn(async move {
+            let _slot = slot;
+            if let Ok(mut res) = send(&app, copy, 1 - index).await {
+                while let Ok(Some(_)) = res.chunk().await {}
+            }
+        });
+    }
+    let mut res = send(&app, call, index).await?;
+    clean(res.headers_mut());
+    let mut response = res.status().into_response();
+    *response.headers_mut() = std::mem::take(res.headers_mut());
+    *response.body_mut() = Body::from_stream(res.bytes_stream());
+    Ok(response)
+}
+
+async fn shutdown() {
+    #[cfg(unix)]
+    {
+        let mut term =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
+        tokio::select! {_=term.recv()=>{},_=tokio::signal::ctrl_c()=>{}}
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await.unwrap();
+}
+#[tokio::main]
+async fn main() {
+    let app = App {
+        routes: Routes::parse(&setting("DEFAULT_POLICY", "{}"), &setting("ROUTES", "[]"))
+            .expect("invalid routing"),
+        upstream: [origin("SERVICE_A"), origin("SERVICE_B")],
+        writes: setting("SHADOW_WRITES", "false").parse().unwrap(),
+        client: Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_millis(number("TIMEOUT_MS", 10000) as u64))
+            .build()
+            .unwrap(),
+        shadows: Arc::new(Semaphore::new(number("MAX_SHADOWS", 16))),
+        requests: Semaphore::new(number("MAX_REQUESTS", 64)),
+        limit: number("MAX_BODY_BYTES", 1048576),
+    };
+    let listener = tokio::net::TcpListener::bind(setting("LISTEN", "0.0.0.0:8080"))
+        .await
+        .unwrap();
+    let router = Router::new().fallback(proxy).with_state(Arc::new(app));
+    axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown())
+        .await
+        .unwrap();
+}

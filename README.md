@@ -21,3 +21,23 @@ export ROUTES='[{"path":"/orders","method":"POST","policy":{}},{"path":"/orders"
 ```
 
 Zero serves A, 100 serves B, intermediate values sample each request independently. Shadow means copy to the other service. GET, HEAD and OPTIONS qualify by default. Never mirror to a production writer without isolating its side effects.
+
+## Run
+
+```sh
+cargo build --locked
+SERVICE_A=http://localhost:5000 SERVICE_B=http://localhost:6000 target/debug/switchyard-proxy
+# In another terminal, launch independent dummy servers and proxy processes
+python3 tests/e2e.py
+```
+
+SERVICE_A and SERVICE_B must be HTTP(S) origins without credentials or paths. LISTEN defaults to 0.0.0.0:8080. Place this reverse proxy behind a trusted TLS ingress. Only expose it to intended clients. The proxy forwards credentials to either configured service, including mirrors. Isolate shadow destinations, disable downstream side effects and use test credentials. SHADOW_WRITES=true permits all methods on shadow-enabled routes. A copied request carries X-Switchyard-Shadow: 1.
+
+| Setting | Default | Meaning |
+| --- | ---: | --- |
+| TIMEOUT_MS | 10000 | Upstream deadline including response transfer |
+| MAX_BODY_BYTES | 1048576 | Buffered request limit, excess returns 413 |
+| MAX_REQUESTS | 64 | Concurrent handlers through upstream headers, excess returns 503 |
+| MAX_SHADOWS | 16 | In-flight mirrors per replica, excess dropped |
+
+Responses stream to clients. No automatic failover or redirect following. A failed upstream returns 502, a timeout before headers returns 504. After headers a failed stream terminates. Use an ingress with client timeouts and connection limits. WebSockets, CONNECT, trailers, streaming uploads and URLs requiring normalization are unsupported. Rules use the encoded path and are not an authorization boundary.
