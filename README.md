@@ -51,3 +51,24 @@ For fixture recording, configure CAPTURE_URL to a trusted external HTTP JSON rec
 **Sensitive data**. The fixture contains the raw path and query, method, request and response media types, status, upstream and both bodies as Base64. Base64 provides no secrecy. Cookies and authorization headers are omitted. Tokens or personal information inside URLs or bodies remain intact. Enable only on approved routes with sanitized data. Use HTTPS and restrict egress. Never replay unsafe methods into live systems. Replay against an isolated service with fresh credentials, comparing the recorded status and decoded response. See tests/e2e.py for a working example.
 
 MAX_CAPTURES (16) limits concurrent recording streams. MAX_EXPORTS (32) limits concurrent HTTP deliveries with a three-second timeout. Delivery is best effort. Saturation, shutdown, disconnection, oversized responses or receiver errors can lose records. Capacity-plan memory for buffered requests, shadow copies, recordings and encoded exports. Monitor receiver health and stderr.
+
+## Docker and Kubernetes
+
+```sh
+docker build -t switchyard:ci .
+bash tests/container.sh   # Linux host network, ports 19080 and 19081
+```
+
+The runtime is distroless Debian with glibc and a numeric non-root user. Rust does not require a separate runtime installation. The manual Publish tested image workflow checks main CI, builds and smoke-tests the image and publishes to GHCR with the full Git SHA. Replace the image placeholder in deploy/kubernetes.yaml with an available image, preferably by digest. Configure registry pull credentials if needed. Set both origins to real service DNS names and apply to a staging namespace first. The HPA requires Metrics Server. Probes check the listener, not upstream availability.
+
+```sh
+kubectl apply -f deploy/kubernetes.yaml
+kubectl rollout status deployment/switchyard
+kubectl set env deployment/switchyard DEFAULT_POLICY='{"b_percent":5,"shadow":false}'
+kubectl rollout status deployment/switchyard
+# Emergency reset to A, removing all per-route overrides and recording
+kubectl set env deployment/switchyard DEFAULT_POLICY='{}' ROUTES='[]' SHADOW_WRITES=false CAPTURE_URL-
+kubectl rollout status deployment/switchyard
+```
+
+During a rolling update old and new replicas may serve different policies. Keep both services available through the rollback window. No session affinity is assumed. Place telemetry endpoints behind authenticated infrastructure or an egress sidecar. Configure sensitive values via Secret references. Use NetworkPolicies to allow only the ingress and required upstream and exporter connections.

@@ -70,3 +70,11 @@ jobs:
         with:
           tool: cargo-mutants
       - run: cargo mutants --file src/lib.rs --timeout 60 -- --lib
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: docker build -t switchyard:ci .
+      - run: bash tests/container.sh
