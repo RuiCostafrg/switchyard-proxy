@@ -1,0 +1,31 @@
+name: Publish tested image
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Require successful main CI for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          result=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$GITHUB_SHA" --jq '.workflow_runs[0].conclusion')
+          test "$result" = success
+      - run: docker build -t "ghcr.io/ruicostafrg/switchyard-proxy:$GITHUB_SHA" .
+      - run: bash tests/container.sh "ghcr.io/ruicostafrg/switchyard-proxy:$GITHUB_SHA"
+      - name: Push commit image
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "ghcr.io/ruicostafrg/switchyard-proxy:$GITHUB_SHA"

@@ -38,3 +38,5 @@ jobs:
       - run: cargo mutants --file src/lib.rs --timeout 60 -- --lib
       - run: cargo +stable build --locked && python3 tests/e2e.py
       - run: cargo +1.95 build --locked && python3 tests/e2e.py
+      - run: docker build -t switchyard:ci .
+      - run: bash tests/container.sh
