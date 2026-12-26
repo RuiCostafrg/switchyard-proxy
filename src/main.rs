@@ -1,7 +1,7 @@
 mod telemetry;
 use axum::{
     Router,
-    body::{Body, Bytes, to_bytes},
+    body::{Body, Bytes, HttpBody, to_bytes},
     extract::{Request, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
@@ -114,6 +114,10 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Result<Response, St
         || !parts.uri.path().starts_with('/')
     {
         return Err(StatusCode::BAD_REQUEST);
+    }
+    // Use Hyper's parsed framing. Unknown lengths are still bounded by to_bytes.
+    if body.size_hint().lower() > app.limit as u64 {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
     let (route, policy) = app.routes.select(parts.method.as_str(), parts.uri.path());
     let access = policy.access;
