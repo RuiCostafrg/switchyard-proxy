@@ -109,3 +109,11 @@ Use distinct Kubernetes names, selectors and HPA targets for each copy. Point ch
 The edge replaces X-Request-ID with a random ID. Checkout must propagate that header on outbound calls. Enable TRUST_REQUEST_ID only on private hops restricted to trusted callers. An absent or invalid ID creates a new one. Keep request_id and hop in CAPTURE_FIELDS. LOG_FIELDS also supports hop. IDs never become metric labels.
 
 Group fixtures by request_id, replay the edge request against isolated checkout-next, and stub tax using the matching inner method, target, request and recorded response. For complete pairs record both hops at 100 percent in a controlled test window. Independent failure filters can omit successful dependency calls even when checkout fails. Delivery is best effort. Repeated indistinguishable calls and concurrent retries need application-level ordering information. Isolate shadow workloads so they cannot trigger real dependency writes.
+
+## Rollback dashboard
+
+Import [migration.json](grafana/migration.json) in Grafana and select a Prometheus data source. The [example Collector Contrib pipeline](grafana/collector.yaml) accepts OTLP/HTTP on port 4318, converts delta histograms to cumulative values and exposes /metrics on port 8889 for Prometheus. Keep both ports private. Set OTEL_EXPORTER_OTLP_ENDPOINT on each proxy and use different PROXY_NAME values for different hops. For multiple replicas use a collector sidecar per replica and scrape each separately to keep cumulative streams independent.
+
+Check that Prometheus has switchyard_upstream_duration_milliseconds_count and the corresponding _sum. If your exporter uses different unit suffixes, adapt the names in the dashboard. Select a hop and route, check actual primary traffic share, then compare A and B volume, 5xx, 4xx and mean time to headers. The gateway panel includes upstream-generated 502 and 504 responses too. Shadow series are separate. Missing data can mean an exporter outage. Confirm traffic and collector health before making rollout decisions.
+
+If the canary breaches your service objectives, restore the last known good policy on the affected deployment and verify traffic share and errors recover. A per-route override takes precedence over DEFAULT_POLICY. The dashboard is read-only.
