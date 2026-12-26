@@ -3,7 +3,39 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[derive(Default)]
+struct Fields(Option<std::collections::BTreeMap<String, String>>);
+
+impl Fields {
+    fn read(key: &str, allowed: &[&str]) -> Self {
+        let Ok(raw) = env::var(key) else {
+            return Self::default();
+        };
+        let map: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(&raw).expect("expected field mapping");
+        let mut names = std::collections::HashSet::new();
+        assert!(
+            !map.is_empty()
+                && map.iter().all(|(k, v)| allowed.contains(&k.as_str())
+                    && !v.trim().is_empty()
+                    && names.insert(v)),
+            "invalid {key}"
+        );
+        Self(Some(map))
+    }
+    fn apply(&self, mut event: Value) -> Value {
+        let Some(map) = &self.0 else { return event };
+        Value::Object(
+            map.iter()
+                .map(|(key, name)| (name.clone(), event[key].take()))
+                .collect(),
+        )
+    }
+}
+
 pub struct Export {
+    access_fields: Fields,
+    capture_fields: Fields,
     client: Client,
     metrics: Option<Url>,
     logs: Option<Url>,
@@ -18,6 +50,24 @@ fn endpoint(key: &str) -> Option<Url> {
 impl Export {
     pub fn new() -> Self {
         Self {
+            access_fields: Fields::read(
+                "LOG_FIELDS",
+                &["route", "upstream", "shadow", "status", "duration_ms"],
+            ),
+            capture_fields: Fields::read(
+                "CAPTURE_FIELDS",
+                &[
+                    "version",
+                    "upstream",
+                    "method",
+                    "target",
+                    "request_type",
+                    "request_base64",
+                    "status",
+                    "response_type",
+                    "response_base64",
+                ],
+            ),
             client: Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
@@ -57,6 +107,7 @@ impl Export {
     pub fn observe(
         &self,
         route: &str,
+        access: switchyard_proxy::Filter,
         index: usize,
         shadow: bool,
         status: u16,
@@ -65,8 +116,11 @@ impl Export {
         let ms = start.elapsed().as_secs_f64() * 1000.;
         let service = ["A", "B"][index];
         let event = json!({"route":route,"upstream":service,"shadow":shadow,"status":status,"duration_ms":ms});
-        println!("{event}");
-        self.post(&self.logs, event);
+        if access.allows(status, rand::random_range(0..100)) {
+            let event = self.access_fields.apply(event);
+            println!("{event}");
+            self.post(&self.logs, event);
+        }
         if self.metrics.is_none() {
             return;
         }
@@ -99,12 +153,12 @@ impl Export {
     ) {
         self.post(
             &self.capture,
-            json!({
+            self.capture_fields.apply(json!({
                 "version":1,"upstream":(["A","B"][index]),"method":call.method.as_str(),
                 "target":call.target,"request_type":content_type(&call.headers),
                 "request_base64":STANDARD.encode(&call.body),"status":status.as_u16(),
                 "response_type":content_type(headers),"response_base64":STANDARD.encode(body)
-            }),
+            })),
         );
     }
 }

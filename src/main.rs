@@ -115,6 +115,7 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Result<Response, St
         return Err(StatusCode::BAD_REQUEST);
     }
     let (route, policy) = app.routes.select(parts.method.as_str(), parts.uri.path());
+    let access = policy.access;
     let index = usize::from(policy.use_b(rand::random_range(0..100)));
     clean(&mut parts.headers);
     for h in [
@@ -150,7 +151,7 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Result<Response, St
             let start = std::time::Instant::now();
             let result = send(&app, copy, 1 - index).await;
             app.export
-                .observe(&route, 1 - index, true, status(&result), start);
+                .observe(&route, access, 1 - index, true, status(&result), start);
             if let Ok(mut res) = result {
                 while let Ok(Some(_)) = res.chunk().await {}
             }
@@ -159,15 +160,22 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Result<Response, St
     let start = std::time::Instant::now();
     let result = send(&app, call.clone(), index).await;
     app.export
-        .observe(route, index, false, status(&result), start);
-    let mut res = result?;
+        .observe(route, access, index, false, status(&result), start);
+    let capture = policy.capture
+        && app.export.capture.is_some()
+        && policy
+            .recording
+            .allows(status(&result), rand::random_range(0..100));
+    let mut res = result.inspect_err(|code| {
+        if capture {
+            app.export
+                .record(&call, index, *code, &HeaderMap::new(), &[]);
+        }
+    })?;
     clean(res.headers_mut());
     let mut response = res.status().into_response();
     *response.headers_mut() = res.headers().clone();
-    *response.body_mut() = if policy.capture
-        && app.export.capture.is_some()
-        && let Ok(slot) = app.captures.clone().try_acquire_owned()
-    {
+    *response.body_mut() = if capture && let Ok(slot) = app.captures.clone().try_acquire_owned() {
         telemetry::capture_stream(res, app.clone(), call, index, slot)
     } else {
         Body::from_stream(res.bytes_stream())

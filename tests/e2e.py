@@ -18,7 +18,7 @@ class Dummy(BaseHTTPRequestHandler):
         events.append((name, self.path, self.headers, body))
         if self.path == "/slow" and name == "B":
             time.sleep(1)
-        self.send_response(302 if self.path == "/redirect" else 200)
+        self.send_response(503 if self.path == "/fail" else 302 if self.path == "/redirect" else 200)
         self.send_header("Location", "/elsewhere")
         self.send_header("Connection", "X-Remove")
         self.send_header("X-Remove", "bad")
@@ -168,3 +168,20 @@ with proxy({"capture":True}, CAPTURE_URL=collector+"/fixtures", MAX_BODY_BYTES="
 with proxy({"capture":True}, CAPTURE_URL="http://127.0.0.1:1") as call:
     assert call()[1]==b"A"
 print("PASS global capture, oversize skip and collector outage isolation")
+
+failures = {"capture":True,"access":{"failures_only":True},"recording":{"failures_only":True}}
+with proxy(failures, [{"path":"/mute","policy":{"capture":True,"access":{"percent":0},"recording":{"percent":0}}}],
+           CAPTURE_URL=collector+"/records", FLUENT_BIT_URL=collector+"/logs",
+           LOG_FIELDS='{"status":"code"}', CAPTURE_FIELDS='{"status":"rc","response_base64":"out"}',
+           OTEL_EXPORTER_OTLP_ENDPOINT=collector) as call:
+    assert call("/")[0]==200 and call("/mute")[0]==200 and call("/fail")[0]==503
+    eventually(lambda: len(events)>=8)
+    time.sleep(.1)
+    assert [json.loads(e[3]) for e in events if e[1]=="/logs"]==[{"code":503}]
+    assert [json.loads(e[3]) for e in events if e[1]=="/records"]==[{"rc":503,"out":"QQ=="}]
+    assert len([e for e in events if e[1]=="/v1/metrics"])==3
+with proxy(failures, SERVICE_A="http://127.0.0.1:1", CAPTURE_URL=collector+"/records") as call:
+    assert call()[0]==502
+    eventually(lambda: len(events)==1)
+    assert json.loads(events[0][3])["status"]==502
+print("PASS failure filters, mute, field aliases, unsampled metrics and connection failure")

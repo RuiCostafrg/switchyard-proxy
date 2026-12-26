@@ -72,3 +72,16 @@ kubectl rollout status deployment/switchyard
 ```
 
 During a rolling update old and new replicas may serve different policies. Keep both services available through the rollback window. No session affinity is assumed. Place telemetry endpoints behind authenticated infrastructure or an egress sidecar. Configure sensitive values via Secret references. Use NetworkPolicies to allow only the ingress and required upstream and exporter connections.
+
+## Control indexing costs
+
+Each policy accepts independent access (stdout and Fluent Bit) and recording (CAPTURE_URL) filters. Defaults are 100 percent, all statuses. Recording still requires capture=true. Failures are HTTP 400 and above, including gateway 502/504 with an empty response body. Sampling is independent per exchange after filtering. Set percent to 0 to mute or 100 to keep every eligible event. Metrics remain unsampled. Local rejections before forwarding and broken response streams are outside fixture capture.
+
+```sh
+export DEFAULT_POLICY='{"capture":true,"recording":{"failures_only":true},"access":{"percent":5}}'
+export ROUTES='[{"path":"/checkout","policy":{"capture":true,"recording":{"percent":10},"access":{"failures_only":true}}}]'
+export LOG_FIELDS='{"status":"http_code","duration_ms":"latency","upstream":"variant"}'
+export CAPTURE_FIELDS='{"status":"code","method":"verb","response_base64":"result"}'
+```
+
+Field maps are global allowlists from canonical keys to unique output names. Unset means all fields. LOG_FIELDS accepts route, upstream, shadow, status, duration_ms. CAPTURE_FIELDS accepts version, upstream, method, target, request_type, request_base64, status, response_type, response_base64. Omitted keys are never sent. This controls top-level fields, not redaction inside encoded bodies. Avoid indexing raw bodies in Elasticsearch. Send full fixtures to restricted object storage via a receiver if replay is required.
