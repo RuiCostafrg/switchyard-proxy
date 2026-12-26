@@ -135,6 +135,19 @@ with proxy({"b_percent":50}) as call:
 with proxy({"b_percent":100}, TIMEOUT_MS="100", MAX_BODY_BYTES="2") as call:
     assert call("/slow")[0] == 504
     assert call("/", "POST", b"123")[0] == 413
+with proxy(MAX_BODY_BYTES="2", MAX_REQUESTS="1") as call:
+    conn = http.client.HTTPConnection(call.address, timeout=3)
+    try:
+        # Keep the upload open without sending the remaining bytes.
+        conn.request("POST", "/", b"x", {"Content-Length": "3"})
+        assert conn.getresponse().status == 413
+        assert call("/", "POST", b"12")[:2] == (200, b"A12")
+    finally:
+        conn.close()
+    assert call("/", "POST", iter([b"12", b"3"]))[0] == 413
+    assert [event[3] for event in events] == [b"12"]
+print("PASS early rejection, exact limit and chunked overflow")
+
 with proxy(SERVICE_A="http://127.0.0.1:1") as call:
     assert call()[0] == 502
 with proxy() as call:
