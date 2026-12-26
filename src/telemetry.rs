@@ -119,12 +119,13 @@ impl Export {
         }
     }
 
-    fn post(&self, target: &Option<Url>, data: Value) {
+    fn post(&self, target: &Option<Url>, build: impl FnOnce() -> Value) {
         let Some(url) = target.clone() else { return };
         let Ok(slot) = self.slots.clone().try_acquire_owned() else {
             eprintln!("export capacity exhausted");
             return;
         };
+        let data = build();
         let client = self.client.clone();
         tokio::spawn(async move {
             let _slot = slot;
@@ -160,7 +161,7 @@ impl Export {
             } else {
                 println!("{event}");
             }
-            self.post(&self.logs, event);
+            self.post(&self.logs, || event);
         }
         if self.metrics.is_none() {
             return;
@@ -180,7 +181,7 @@ impl Export {
             .unwrap_or_default()
             .as_nanos();
         let point = json!({"attributes":attrs,"timeUnixNano":now.to_string(),"startTimeUnixNano":now.saturating_sub(start.elapsed().as_nanos()).to_string(),"count":"1","sum":ms,"bucketCounts":["1"]});
-        self.post(&self.metrics,json!({"resourceMetrics":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"switchyard-proxy"}}]},"scopeMetrics":[{"metrics":[{"name":"switchyard.upstream.duration","unit":"ms","histogram":{"aggregationTemporality":1,"dataPoints":[point]}}]}]}]}));
+        self.post(&self.metrics, || json!({"resourceMetrics":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"switchyard-proxy"}}]},"scopeMetrics":[{"metrics":[{"name":"switchyard.upstream.duration","unit":"ms","histogram":{"aggregationTemporality":1,"dataPoints":[point]}}]}]}]}));
     }
 }
 
@@ -195,7 +196,7 @@ impl Export {
     ) {
         self.post(
             &self.capture,
-            self.capture_fields.apply(json!({
+            || self.capture_fields.apply(json!({
                 "request_id":call.headers["x-request-id"].to_str().unwrap(),"hop":self.hop,"version":1,"upstream":(["A","B"][index]),"method":call.method.as_str(),
                 "target":call.target,"request_type":content_type(&call.headers),
                 "request_base64":self.capture_fields.includes("request_base64").then(|| STANDARD.encode(&call.body)),"status":status.as_u16(),
@@ -254,4 +255,18 @@ pub fn capture_stream(
             }
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saturated_export_skips_payload_construction() {
+        let mut export = Export::new(None);
+        export.slots = Arc::new(Semaphore::new(1));
+        let _held = export.slots.try_acquire().unwrap();
+        let target = Some(Url::parse("http://localhost/capture").unwrap());
+        export.post(&target, || panic!("built a payload without an export slot"));
+    }
 }
