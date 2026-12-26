@@ -1,5 +1,6 @@
 """Live HTTP tests. No third-party Python packages or external services."""
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
 import os
@@ -61,7 +62,7 @@ def eventually(check):
 
 
 @contextlib.contextmanager
-def proxy(policy=None, routes=None, **extra):
+def proxy(policy=None, routes=None, stdout=None, **extra):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -69,7 +70,7 @@ def proxy(policy=None, routes=None, **extra):
                LISTEN=f"127.0.0.1:{port}", DEFAULT_POLICY=json.dumps(policy or {}),
                ROUTES=json.dumps(routes or []))
     env.update(extra)
-    proc = subprocess.Popen([os.path.join(os.getenv("CARGO_TARGET_DIR","target"), "debug", "switchyard-proxy")], env=env)
+    proc = subprocess.Popen([os.path.join(os.getenv("CARGO_TARGET_DIR","target"), "debug", "switchyard-proxy")], env=env, stdout=stdout)
     def ready():
         assert proc.poll() is None
         with socket.socket() as s:
@@ -89,7 +90,12 @@ def proxy(policy=None, routes=None, **extra):
         yield request
     finally:
         proc.terminate()
-        proc.wait(timeout=5)
+        try:
+            assert proc.wait(timeout=5) == 0
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            raise
 
 
 with proxy() as call:
@@ -231,3 +237,53 @@ with proxy({"capture":True}, SERVICE_A=b, TRUST_REQUEST_ID="true", PROXY_NAME="t
         assert base64.b64decode(pair["tax"]["response_base64"])==b"B42"
         assert base64.b64decode(pair["edge"]["response_base64"])==b"AB42"
 print("PASS edge -> A -> dependency proxy -> B paired replay fixtures")
+
+def fill_pipe(wr):
+    os.set_blocking(wr, False)
+    size = 0
+    try:
+        while True:
+            size += os.write(wr, b"x" * 4096)
+    except BlockingIOError:
+        os.set_blocking(wr, True)
+    return size
+
+
+rd, wr = os.pipe()
+with os.fdopen(rd, "rb") as reader, os.fdopen(wr, "wb") as writer:
+    size = fill_pipe(wr)
+    with proxy(stdout=writer, TOKIO_WORKER_THREADS="1") as call, ThreadPoolExecutor(1) as pool:
+        response = pool.submit(call)
+        try:
+            eventually(lambda: len(events) == 1)
+            time.sleep(.1)
+            assert not response.done()
+        finally:
+            assert reader.read(size) == b"x" * size
+        assert response.result()[:2] == (200, b"A")
+    writer.close()
+    assert json.loads(reader.read())["status"] == 200
+print("PASS default stdout backpressure and delivery")
+
+# Keep the reader idle through shutdown, even after queue saturation.
+rd, wr = os.pipe()
+with os.fdopen(rd, "rb") as reader, os.fdopen(wr, "wb") as writer:
+    size = fill_pipe(wr)
+    with proxy(stdout=writer, TOKIO_WORKER_THREADS="1", ASYNC_STDOUT="true") as call:
+        for _ in range(260):
+            assert call()[:2] == (200, b"A")
+    assert reader.read(size) == b"x" * size
+    reader.close()
+    with proxy(stdout=writer, TOKIO_WORKER_THREADS="1", ASYNC_STDOUT="true") as call:
+        assert call()[:2] == (200, b"A")
+        assert call("/fail")[:2] == (503, b"A")
+print("PASS blocked and closed stdout, queue saturation and bounded shutdown")
+
+rd, wr = os.pipe()
+with os.fdopen(rd, "rb") as reader, os.fdopen(wr, "wb") as writer:
+    with proxy(stdout=writer, ASYNC_STDOUT="true", LOG_FIELDS='{"status":"code"}') as call:
+        assert call()[0] == 200
+        assert call("/fail")[0] == 503
+    writer.close()
+    assert [json.loads(line) for line in reader] == [{"code":200}, {"code":503}]
+print("PASS ordered stdout delivery on shutdown")
