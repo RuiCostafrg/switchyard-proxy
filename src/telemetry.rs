@@ -66,6 +66,8 @@ pub struct Export {
     logs: Option<Url>,
     pub capture: Option<Url>,
     slots: Arc<Semaphore>,
+    connections: Arc<Semaphore>,
+    stop_reading: Arc<tokio::sync::Notify>,
 }
 
 fn endpoint(key: &str) -> Option<Url> {
@@ -74,6 +76,7 @@ fn endpoint(key: &str) -> Option<Url> {
 
 impl Export {
     pub fn new(stdout: Option<SyncSender<String>>) -> Self {
+        let limit = number("MAX_EXPORTS", 32);
         Self {
             stdout,
             hop: setting("PROXY_NAME", "edge"),
@@ -115,7 +118,9 @@ impl Export {
             }),
             logs: endpoint("FLUENT_BIT_URL"),
             capture: endpoint("CAPTURE_URL"),
-            slots: Arc::new(Semaphore::new(number("MAX_EXPORTS", 32))),
+            slots: Arc::new(Semaphore::new(limit)),
+            connections: Arc::new(Semaphore::new(limit)),
+            stop_reading: Arc::default(),
         }
     }
 
@@ -127,16 +132,37 @@ impl Export {
         };
         let data = build();
         let client = self.client.clone();
+        let connections = self.connections.clone();
+        let stop_reading = self.stop_reading.clone();
         tokio::spawn(async move {
-            let _slot = slot;
-            if !client
-                .post(url)
-                .json(&data)
-                .send()
-                .await
-                .is_ok_and(|r| r.status().is_success())
-            {
+            // Acknowledgements may borrow idle capacity, but a new delivery
+            // takes priority. Keep the connection permit until the body drops.
+            let _connection = match connections.try_acquire() {
+                Ok(permit) => permit,
+                Err(_) => {
+                    stop_reading.notify_waiters();
+                    connections.acquire().await.unwrap()
+                }
+            };
+            let Ok(mut response) = client.post(url).json(&data).send().await else {
                 eprintln!("export failed");
+                return;
+            };
+            if !response.status().is_success() {
+                eprintln!("export failed");
+                return;
+            }
+            // Only drain small, known-length acknowledgements. Register before
+            // releasing admission so a replacement POST cannot miss this read.
+            if matches!(response.content_length(), Some(1..=4096)) {
+                let cancelled = stop_reading.notified();
+                drop(slot);
+                drop(data);
+                tokio::select! {
+                    _ = cancelled => {}
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    _ = async { while let Ok(Some(_)) = response.chunk().await {} } => {}
+                }
             }
         });
     }
