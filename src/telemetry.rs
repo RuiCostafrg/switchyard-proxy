@@ -53,7 +53,7 @@ pub fn stdout_writer() -> (SyncSender<String>, tokio::sync::oneshot::Receiver<()
 }
 
 pub struct Export {
-    stdout: SyncSender<String>,
+    stdout: Option<SyncSender<String>>,
     hop: String,
     access_fields: Fields,
     capture_fields: Fields,
@@ -69,7 +69,7 @@ fn endpoint(key: &str) -> Option<Url> {
 }
 
 impl Export {
-    pub fn new(stdout: SyncSender<String>) -> Self {
+    pub fn new(stdout: Option<SyncSender<String>>) -> Self {
         Self {
             stdout,
             hop: setting("PROXY_NAME", "edge"),
@@ -150,8 +150,12 @@ impl Export {
         let event = json!({"hop":self.hop,"route":route,"upstream":service,"shadow":shadow,"status":status,"duration_ms":ms});
         if access.allows(status, rand::random_range(0..100)) {
             let event = self.access_fields.apply(event);
-            // Drop the newest stdout line on saturation or disconnection.
-            let _ = self.stdout.try_send(format!("{event}\n"));
+            if let Some(stdout) = &self.stdout {
+                // Drop the newest stdout line on saturation or disconnection.
+                let _ = stdout.try_send(format!("{event}\n"));
+            } else {
+                println!("{event}");
+            }
             self.post(&self.logs, event);
         }
         if self.metrics.is_none() {

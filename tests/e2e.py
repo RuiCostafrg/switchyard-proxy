@@ -1,5 +1,6 @@
 """Live HTTP tests. No third-party Python packages or external services."""
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
 import os
@@ -237,9 +238,7 @@ with proxy({"capture":True}, SERVICE_A=b, TRUST_REQUEST_ID="true", PROXY_NAME="t
         assert base64.b64decode(pair["edge"]["response_base64"])==b"AB42"
 print("PASS edge -> A -> dependency proxy -> B paired replay fixtures")
 
-# Keep the reader open but idle through shutdown, even after queue saturation.
-rd, wr = os.pipe()
-with os.fdopen(rd, "rb") as reader, os.fdopen(wr, "wb") as writer:
+def fill_pipe(wr):
     os.set_blocking(wr, False)
     size = 0
     try:
@@ -247,19 +246,42 @@ with os.fdopen(rd, "rb") as reader, os.fdopen(wr, "wb") as writer:
             size += os.write(wr, b"x" * 4096)
     except BlockingIOError:
         os.set_blocking(wr, True)
-    with proxy(stdout=writer, TOKIO_WORKER_THREADS="1") as call:
+    return size
+
+
+rd, wr = os.pipe()
+with os.fdopen(rd, "rb") as reader, os.fdopen(wr, "wb") as writer:
+    size = fill_pipe(wr)
+    with proxy(stdout=writer, TOKIO_WORKER_THREADS="1") as call, ThreadPoolExecutor(1) as pool:
+        response = pool.submit(call)
+        try:
+            eventually(lambda: len(events) == 1)
+            time.sleep(.1)
+            assert not response.done()
+        finally:
+            assert reader.read(size) == b"x" * size
+        assert response.result()[:2] == (200, b"A")
+    writer.close()
+    assert json.loads(reader.read())["status"] == 200
+print("PASS default stdout backpressure and delivery")
+
+# Keep the reader idle through shutdown, even after queue saturation.
+rd, wr = os.pipe()
+with os.fdopen(rd, "rb") as reader, os.fdopen(wr, "wb") as writer:
+    size = fill_pipe(wr)
+    with proxy(stdout=writer, TOKIO_WORKER_THREADS="1", ASYNC_STDOUT="true") as call:
         for _ in range(260):
             assert call()[:2] == (200, b"A")
     assert reader.read(size) == b"x" * size
     reader.close()
-    with proxy(stdout=writer, TOKIO_WORKER_THREADS="1") as call:
+    with proxy(stdout=writer, TOKIO_WORKER_THREADS="1", ASYNC_STDOUT="true") as call:
         assert call()[:2] == (200, b"A")
         assert call("/fail")[:2] == (503, b"A")
 print("PASS blocked and closed stdout, queue saturation and bounded shutdown")
 
 rd, wr = os.pipe()
 with os.fdopen(rd, "rb") as reader, os.fdopen(wr, "wb") as writer:
-    with proxy(stdout=writer, LOG_FIELDS='{"status":"code"}') as call:
+    with proxy(stdout=writer, ASYNC_STDOUT="true", LOG_FIELDS='{"status":"code"}') as call:
         assert call()[0] == 200
         assert call("/fail")[0] == 503
     writer.close()
