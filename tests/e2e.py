@@ -143,7 +143,7 @@ with proxy({"b_percent":50}) as call:
 with proxy({"b_percent":100}, TIMEOUT_MS="100", MAX_BODY_BYTES="2") as call:
     assert call("/slow")[0] == 504
     assert call("/", "POST", b"123")[0] == 413
-with proxy(MAX_BODY_BYTES="2", MAX_REQUESTS="1") as call:
+with proxy(MAX_BODY_BYTES="2", MAX_REQUESTS="1", UPLOAD_TIMEOUT_MS="1000") as call:
     conn = http.client.HTTPConnection(call.address, timeout=3)
     try:
         # Keep the upload open without sending the remaining bytes.
@@ -154,7 +154,28 @@ with proxy(MAX_BODY_BYTES="2", MAX_REQUESTS="1") as call:
         conn.close()
     assert call("/", "POST", iter([b"12", b"3"]))[0] == 413
     assert [event[3] for event in events] == [b"12"]
+    assert call("/", "POST", iter([b"1", b"2"]))[:2] == (200, b"A12")
 print("PASS early rejection, exact limit and chunked overflow")
+
+with proxy(MAX_REQUESTS="1", UPLOAD_TIMEOUT_MS="200") as call:
+    conn = http.client.HTTPConnection(call.address, timeout=3)
+    try:
+        conn.request("POST", "/", b"x", {"Content-Length": "2"})
+        assert conn.getresponse().status == 408
+        assert not events
+        assert call()[0] == 200
+    finally:
+        conn.close()
+with proxy(TIMEOUT_MS="200") as call:
+    conn = http.client.HTTPConnection(call.address, timeout=3)
+    try:
+        conn.request("POST", "/", b"x", {"Content-Length": "2"})
+        time.sleep(.4)
+        conn.send(b"y")
+        assert conn.getresponse().read() == b"Axy"
+    finally:
+        conn.close()
+print("PASS upload deadline releases capacity and defaults to unlimited")
 
 with proxy(SERVICE_A="http://127.0.0.1:1") as call:
     assert call()[0] == 502
