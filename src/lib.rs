@@ -1,11 +1,39 @@
 use serde::Deserialize;
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Copy, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Policy {
     pub b_percent: u8,
     pub shadow: bool,
     pub capture: bool,
+    pub recording: Filter,
+    pub access: Filter,
+}
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Filter {
+    failures_only: bool,
+    percent: Option<u8>,
+}
+
+impl Filter {
+    pub fn allows(self, status: u16, bucket: u8) -> bool {
+        (!self.failures_only || status >= 400) && bucket < self.percent.unwrap_or(100)
+    }
+}
+
+impl Policy {
+    fn invalid(&self) -> bool {
+        [
+            Some(self.b_percent),
+            self.recording.percent,
+            self.access.percent,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|n| n > 100)
+    }
 }
 
 #[derive(Deserialize)]
@@ -27,9 +55,9 @@ impl Routes {
     pub fn parse(default: &str, rules: &str) -> Result<Self, String> {
         let default: Policy = serde_json::from_str(default).map_err(|e| e.to_string())?;
         let rules: Vec<Rule> = serde_json::from_str(rules).map_err(|e| e.to_string())?;
-        if default.b_percent > 100
+        if default.invalid()
             || rules.iter().any(|r| {
-                r.policy.b_percent > 100
+                r.policy.invalid()
                     || !r.path.starts_with('/')
                     || r.path.contains(['?', '#'])
                     || (r.prefix && r.path.ends_with('/'))
@@ -121,5 +149,35 @@ mod tests {
             assert!(!p.mirror("GET", true));
         }
         assert!(!routes.select("GET", "/y/").1.use_b(0));
+    }
+}
+
+#[test]
+fn sampling() {
+    for percent in [0, 1, 50, 100] {
+        for failures_only in [true, false] {
+            let filter = Filter {
+                percent: Some(percent),
+                failures_only,
+            };
+            for status in [200, 399, 400, 503] {
+                let count = (0..100).filter(|&b| filter.allows(status, b)).count();
+                assert_eq!(
+                    count,
+                    if failures_only && status < 400 {
+                        0
+                    } else {
+                        percent as usize
+                    }
+                );
+            }
+        }
+    }
+    assert!(Filter::default().allows(200, 99));
+    for field in ["recording", "access"] {
+        for n in [100, 101] {
+            let d = serde_json::json!({field:{"percent":n}});
+            assert_eq!(Routes::parse(&d.to_string(), "[]").is_ok(), n == 100);
+        }
     }
 }
