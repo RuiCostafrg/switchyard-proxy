@@ -17,6 +17,7 @@ struct App {
     upstream: [String; 2],
     client: Client,
     writes: bool,
+    trust_id: bool,
     shadows: Arc<Semaphore>,
     captures: Arc<Semaphore>,
     requests: Semaphore,
@@ -130,6 +131,20 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Result<Response, St
     ] {
         parts.headers.remove(h);
     }
+    let id = parts
+        .headers
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| {
+            app.trust_id
+                && !s.is_empty()
+                && s.len() <= 128
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        })
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{:032x}", rand::random::<u128>()));
+    parts.headers.insert("x-request-id", id.parse().unwrap());
     let call = Call {
         method: parts.method,
         target: parts.uri.path_and_query().unwrap().to_string(),
@@ -200,6 +215,7 @@ async fn main() {
         routes: Routes::parse(&setting("DEFAULT_POLICY", "{}"), &setting("ROUTES", "[]"))
             .expect("invalid routing"),
         upstream: [origin("SERVICE_A"), origin("SERVICE_B")],
+        trust_id: setting("TRUST_REQUEST_ID", "false").parse().unwrap(),
         writes: setting("SHADOW_WRITES", "false").parse().unwrap(),
         client: Client::builder()
             .no_proxy()

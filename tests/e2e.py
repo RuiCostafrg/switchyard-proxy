@@ -16,6 +16,12 @@ class Dummy(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         name = self.server.name
         events.append((name, self.path, self.headers, body))
+        if name=="A" and self.path=="/checkout":
+            conn=http.client.HTTPConnection(dependency,timeout=3)
+            conn.request("POST","/tax",body,{"X-Request-ID":self.headers["X-Request-ID"]})
+            response=conn.getresponse()
+            body=response.read()
+            conn.close()
         if self.path == "/slow" and name == "B":
             time.sleep(1)
         self.send_response(503 if self.path == "/fail" else 302 if self.path == "/redirect" else 200)
@@ -79,6 +85,7 @@ def proxy(policy=None, routes=None, **extra):
     try:
         eventually(ready)
         events.clear()
+        request.address=f"127.0.0.1:{port}"
         yield request
     finally:
         proc.terminate()
@@ -185,3 +192,17 @@ with proxy(failures, SERVICE_A="http://127.0.0.1:1", CAPTURE_URL=collector+"/rec
     eventually(lambda: len(events)==1)
     assert json.loads(events[0][3])["status"]==502
 print("PASS failure filters, mute, field aliases, unsampled metrics and connection failure")
+
+with proxy({"capture":True}, SERVICE_A=b, TRUST_REQUEST_ID="true", PROXY_NAME="tax",
+           CAPTURE_URL=collector+"/records") as inner:
+    dependency=inner.address
+    with proxy({"capture":True}, CAPTURE_URL=collector+"/records") as edge:
+        assert edge("/checkout","POST",b"42")[1]==b"AB42"
+        eventually(lambda: len(events)==4)
+        pair={r["hop"]:r for n,p,h,d in events if n=="collector" for r in [json.loads(d)]}
+        assert pair["tax"]["request_id"]==pair["edge"]["request_id"]
+        assert len(pair["edge"]["request_id"])==32
+        assert pair["tax"]["target"]=="/tax" and pair["edge"]["target"]=="/checkout"
+        assert base64.b64decode(pair["tax"]["response_base64"])==b"B42"
+        assert base64.b64decode(pair["edge"]["response_base64"])==b"AB42"
+print("PASS edge -> A -> dependency proxy -> B paired replay fixtures")
