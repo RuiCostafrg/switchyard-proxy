@@ -49,12 +49,13 @@ struct Rule {
 pub struct Routes {
     default: Policy,
     rules: Vec<Rule>,
+    linear_len: usize,
 }
 
 impl Routes {
     pub fn parse(default: &str, rules: &str) -> Result<Self, String> {
         let default: Policy = serde_json::from_str(default).map_err(|e| e.to_string())?;
-        let rules: Vec<Rule> = serde_json::from_str(rules).map_err(|e| e.to_string())?;
+        let mut rules: Vec<Rule> = serde_json::from_str(rules).map_err(|e| e.to_string())?;
         if default.invalid()
             || rules.iter().any(|r| {
                 r.policy.invalid()
@@ -65,11 +66,27 @@ impl Routes {
         {
             return Err("invalid path or percentage".into());
         }
-        Ok(Self { default, rules })
+        // Keep small tables and early hits on the linear path. Prefixes in
+        // the tail require the original order across different paths.
+        const LINEAR: usize = 16;
+        let mut linear_len = rules.len();
+        if let Some(tail) = rules.get_mut(LINEAR..)
+            && !tail.iter().any(|r| r.prefix)
+        {
+            // Stable ordering preserves precedence across methods and duplicates.
+            tail.sort_by(|a, b| a.path.cmp(&b.path));
+            linear_len = LINEAR;
+        }
+        Ok(Self {
+            default,
+            rules,
+            linear_len,
+        })
     }
 
     pub fn select(&self, method: &str, path: &str) -> (&str, &Policy) {
-        for rule in &self.rules {
+        let (head, tail) = self.rules.split_at(self.linear_len);
+        for rule in head {
             if rule.method.as_deref().is_none_or(|m| m == method)
                 && (path == rule.path
                     || (rule.prefix
@@ -77,6 +94,15 @@ impl Routes {
                             .strip_prefix(&rule.path)
                             .is_some_and(|s| s.starts_with('/'))))
             {
+                return (&rule.path, &rule.policy);
+            }
+        }
+        let start = tail.partition_point(|r| r.path.as_str() < path);
+        for rule in &tail[start..] {
+            if rule.path != path {
+                break;
+            }
+            if rule.method.as_deref().is_none_or(|m| m == method) {
                 return (&rule.path, &rule.policy);
             }
         }
@@ -118,6 +144,49 @@ mod tests {
         ] {
             let rule = serde_json::json!([{"path":path,"prefix":prefix,"policy":{"b_percent":n}}]);
             assert!(Routes::parse("{}", &rule.to_string()).is_err());
+        }
+    }
+
+    #[test]
+    fn large_tables_match_an_ordered_scan() {
+        use serde_json::json;
+        let mut rules: Vec<_> = (0..40)
+            .rev()
+            .map(|i| {
+                json!({
+                    "path": format!("/item/{i}"), "policy": {"b_percent": i}
+                })
+            })
+            .collect();
+        rules[0] = json!({"path":"/early","prefix":true,"policy":{"b_percent":40}});
+        rules.push(json!({"path":"/early/sub","policy":{"b_percent":41}}));
+        rules.push(json!({"path":"/x","method":"POST","policy":{"b_percent":42}}));
+        rules.push(json!({"path":"/x","policy":{"b_percent":43}}));
+        rules.push(json!({"path":"/x","method":"GET","policy":{"b_percent":44}}));
+        rules.push(json!({"path":"/z","method":"GET","policy":{"b_percent":45}}));
+
+        for prefix in [false, true] {
+            rules[20]["prefix"] = json!(prefix);
+            let input = serde_json::to_string(&rules).unwrap();
+            let ordered: Vec<Rule> = serde_json::from_str(&input).unwrap();
+            let routes = Routes::parse(r#"{"b_percent":99}"#, &input).unwrap();
+            for method in ["GET", "POST", "get"] {
+                for rule in &ordered {
+                    for suffix in ["", "/", "/sub", "0"] {
+                        let path = format!("{}{suffix}", rule.path);
+                        let expected = ordered
+                            .iter()
+                            .find(|r| {
+                                r.method.as_deref().is_none_or(|m| m == method)
+                                    && (path == r.path
+                                        || (r.prefix && path.starts_with(&format!("{}/", r.path))))
+                            })
+                            .map_or(("default", 99), |r| (r.path.as_str(), r.policy.b_percent));
+                        let (label, policy) = routes.select(method, &path);
+                        assert_eq!((label, policy.b_percent), expected, "{method} {path}");
+                    }
+                }
+            }
         }
     }
 
