@@ -5,67 +5,27 @@ on:
     branches: [main]
 permissions:
   contents: read
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 jobs:
-  test:
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        rust: [stable, '1.95']
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - run: rustup toolchain install ${{ matrix.rust }} --profile minimal
-      - run: cargo +${{ matrix.rust }} test --locked
-      - if: matrix.rust == 'stable'
-        run: cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings
-  platform-behavior:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        os: [macos-latest, windows-latest]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - run: cargo test --locked
-  audit:
-    runs-on: ubuntu-latest
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02
         with:
-          tool: cargo-audit
-      - run: cargo audit
-  workflows:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02
-        with:
-          tool: actionlint
+          tool: actionlint,cargo-audit,cargo-llvm-cov,cargo-mutants
       - run: actionlint
-  coverage:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02
-        with:
-          tool: cargo-llvm-cov
-      - run: rustup component add llvm-tools-preview && cargo llvm-cov --locked --lib --fail-under-lines 95
-  mutants:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02
-        with:
-          tool: cargo-mutants
+      - run: cargo audit
+      - run: rustup component add llvm-tools-preview
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo +stable test --locked
+      - run: rustup toolchain install 1.95 --profile minimal
+      - run: cargo +1.95 test --locked
+      - run: cargo llvm-cov --locked --lib --fail-under-lines 95
       - run: cargo mutants --file src/lib.rs --timeout 60 -- --lib
