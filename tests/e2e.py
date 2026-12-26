@@ -332,3 +332,45 @@ with os.fdopen(rd, "rb") as reader, os.fdopen(wr, "wb") as writer:
     writer.close()
     assert [json.loads(line) for line in reader] == [{"code":200}, {"code":503}]
 print("PASS ordered stdout delivery on shutdown")
+
+
+class AckCollector(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+
+    def do_POST(self):
+        event = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        acknowledgements.append((self.client_address, event["status"]))
+        self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n")
+        if len(acknowledgements) == 2:
+            # Leave this body unfinished while another delivery needs the slot.
+            stalled.set()
+            self.connection.settimeout(2)
+            if self.rfile.read(1) == b"":
+                closed.set()
+            self.close_connection = True
+            return
+        time.sleep(.005)
+        self.wfile.write(b"{}")
+        sent.set()
+
+
+acknowledgements = []
+sent, stalled, closed = (threading.Event() for _ in range(3))
+with ThreadingHTTPServer(("127.0.0.1", 0), AckCollector) as server:
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_port}/logs"
+    with proxy(FLUENT_BIT_URL=url, MAX_EXPORTS="1") as call:
+        assert call()[:2] == (200, b"A")
+        assert sent.wait(2)
+        time.sleep(.03)  # Let the client return the connection to its pool.
+        assert call("/fail")[:2] == (503, b"A")
+        assert stalled.wait(2)
+        assert acknowledgements[0][0] == acknowledgements[1][0]
+        time.sleep(.01)  # Allow the exporter to receive the headers.
+        sent.clear()
+        assert call()[:2] == (200, b"A")
+        assert sent.wait(2) and closed.wait(2)
+        assert [status for _, status in acknowledgements] == [200, 503, 200]
+    server.shutdown()
+print("PASS exporter reuses delayed acknowledgements and yields stalled reads")
