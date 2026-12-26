@@ -151,7 +151,19 @@ with proxy(routes=[{"path":"/fixture","policy":{"capture":True,"shadow":True}}],
     metrics=[e for p,e in exports if p=="/v1/metrics"]
     assert len(metrics)==2
     for m in metrics:
-        hist=m["resourceMetrics"][0]["scopeMetrics"][0]["metrics"][0]["histogram"]
+        metric=m["resourceMetrics"][0]["scopeMetrics"][0]["metrics"][0]
+        hist=metric["histogram"]
+        assert hist["aggregationTemporality"]==1 and metric["unit"]=="ms"
+        labels={a["key"] for a in hist["dataPoints"][0]["attributes"]}
+        assert labels=={"route","hop","upstream","shadow","status"}
+        if os.path.exists("grafana/migration.json"):
+            with open("grafana/migration.json") as f:
+                panels=json.load(f)["panels"]
+            assert len(panels)==6
+            prefix=metric["name"].replace(".","_")+"_milliseconds_"
+            for panel in panels:
+                expr=panel["targets"][0]["expr"]
+                assert prefix+"count" in expr and "${hop:regex}" in expr and "${route:regex}" in expr
         assert hist["dataPoints"][0]["count"]=="1"
     fixture,=[e for p,e in exports if p=="/fixtures"]
     assert fixture["target"]=="/fixture?q=one"
