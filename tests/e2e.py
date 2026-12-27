@@ -19,6 +19,8 @@ class Dummy(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         name = self.server.name
         events.append((name, self.path, self.headers, body))
+        if name == "collector" and self.path == "/hold":
+            assert release_export.wait(5)
         if name=="A" and self.path=="/checkout":
             conn=http.client.HTTPConnection(dependency,timeout=3)
             conn.request("POST","/tax",body,{"X-Request-ID":self.headers["X-Request-ID"]})
@@ -290,6 +292,35 @@ for fields, expected in [
         assert call("/exact", "POST", b"\x00")[1] == b"A\x00"
         eventually(lambda: recordings() == [expected])
 print("PASS metadata and one-sided capture aliases at the response limit")
+
+large_body = bytes(range(256)) * 4096
+release_export = threading.Event()
+with tempfile.TemporaryFile() as errors, proxy(
+    {"capture":True}, CAPTURE_URL=collector+"/hold", MAX_EXPORTS="1",
+    OFFLOAD_LARGE_CAPTURES="true", TOKIO_WORKER_THREADS="1", stderr=errors, MAX_BODY_BYTES=str(len(large_body)+1),
+) as call:
+    try:
+        assert call("/fixed", "POST", large_body)[:2] == (200, b"A"+large_body)
+        eventually(lambda: any(e[0] == "collector" for e in events))
+        # The first delivery still owns the only slot while awaiting headers.
+        assert call("/busy")[:2] == (200, b"A")
+        errors.seek(0)
+        diagnostics = errors.read()
+        assert diagnostics == b"export capacity exhausted\n", diagnostics
+    finally:
+        release_export.set()
+    record, = recordings()
+    assert record["target"] == "/fixed" and record["method"] == "POST"
+    assert base64.b64decode(record["request_base64"]) == large_body
+    assert base64.b64decode(record["response_base64"]) == b"A"+large_body
+large_body = large_body * 2
+with proxy({"capture":True}, SERVICE_A="http://127.0.0.1:1",
+           OFFLOAD_LARGE_CAPTURES="true", CAPTURE_URL=collector+"/records", TOKIO_WORKER_THREADS="1", MAX_BODY_BYTES=str(len(large_body)),
+           CAPTURE_FIELDS='{"status":"rc","request_base64":"in","response_base64":"out"}') as call:
+    assert call("/failure", "POST", large_body)[0] == 502
+    eventually(lambda: any(e[0] == "collector" for e in events))
+    assert recordings() == [{"rc":502, "in":base64.b64encode(large_body).decode(), "out":""}]
+print("PASS large full captures, saturated delivery and aliased gateway failure")
 
 finish_stream = threading.Event()
 with proxy({"capture":True}, CAPTURE_URL=collector+"/records",

@@ -192,12 +192,16 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Result<Response, St
         && policy
             .recording
             .allows(status(&result), rand::random_range(0..100));
-    let mut res = result.inspect_err(|code| {
-        if capture {
-            app.export
-                .record(&call, index, *code, &HeaderMap::new(), &[]);
+    let mut res = match result {
+        Ok(res) => res,
+        Err(code) => {
+            if capture {
+                app.export
+                    .record(call, index, code, HeaderMap::new(), Vec::new());
+            }
+            return Err(code);
         }
-    })?;
+    };
     clean(res.headers_mut());
     let mut response = res.status().into_response();
     *response.headers_mut() = res.headers().clone();

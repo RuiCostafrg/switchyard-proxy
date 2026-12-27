@@ -78,11 +78,17 @@ fn diagnostic(stderr: Option<&SyncSender<&'static str>>, line: &'static str) {
     }
 }
 
+enum Payload {
+    Ready(Value),
+    LargeCapture(Box<dyn FnOnce() -> Value + Send>),
+}
+
 pub struct Export {
     writers: Option<Writers>,
     hop: String,
     access_fields: Fields,
-    capture_fields: Fields,
+    capture_fields: Arc<Fields>,
+    offload_captures: bool,
     client: Client,
     metrics: Option<Url>,
     logs: Option<Url>,
@@ -113,7 +119,10 @@ impl Export {
                     "hop",
                 ],
             ),
-            capture_fields: Fields::read(
+            offload_captures: setting("OFFLOAD_LARGE_CAPTURES", "false")
+                .parse()
+                .expect("invalid OFFLOAD_LARGE_CAPTURES"),
+            capture_fields: Arc::new(Fields::read(
                 "CAPTURE_FIELDS",
                 &[
                     "request_id",
@@ -128,7 +137,7 @@ impl Export {
                     "response_type",
                     "response_base64",
                 ],
-            ),
+            )),
             client: Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
@@ -147,6 +156,10 @@ impl Export {
     }
 
     fn post(&self, target: &Option<Url>, build: impl FnOnce() -> Value) {
+        self.post_payload(target, || Payload::Ready(build()));
+    }
+
+    fn post_payload(&self, target: &Option<Url>, build: impl FnOnce() -> Payload) {
         let Some(url) = target.clone() else { return };
         let stderr = self.writers.as_ref().map(|w| &w.stderr);
         let Ok(slot) = self.slots.clone().try_acquire_owned() else {
@@ -154,11 +167,23 @@ impl Export {
             return;
         };
         let stderr = stderr.cloned();
-        let data = build();
+        let payload = build();
         let client = self.client.clone();
         let connections = self.connections.clone();
         let stop_reading = self.stop_reading.clone();
         tokio::spawn(async move {
+            let (request, slot) = match payload {
+                Payload::Ready(data) => (client.post(url).json(&data), slot),
+                Payload::LargeCapture(encode) => {
+                    // Keep admission with the work even if this task is cancelled.
+                    let prepare = move || (client.post(url).json(&encode()), slot);
+                    let Ok(prepared) = tokio::task::spawn_blocking(prepare).await else {
+                        diagnostic(stderr.as_ref(), "export failed\n");
+                        return;
+                    };
+                    prepared
+                }
+            };
             // Acknowledgements may borrow idle capacity, but a new delivery
             // takes priority. Keep the connection permit until the body drops.
             let _connection = match connections.try_acquire() {
@@ -168,7 +193,7 @@ impl Export {
                     connections.acquire().await.unwrap()
                 }
             };
-            let Ok(mut response) = client.post(url).json(&data).send().await else {
+            let Ok(mut response) = request.send().await else {
                 diagnostic(stderr.as_ref(), "export failed\n");
                 return;
             };
@@ -181,7 +206,6 @@ impl Export {
             if matches!(response.content_length(), Some(1..=4096)) {
                 let cancelled = stop_reading.notified();
                 drop(slot);
-                drop(data);
                 tokio::select! {
                     _ = cancelled => {}
                     _ = tokio::time::sleep(Duration::from_millis(50)) => {}
@@ -238,21 +262,36 @@ impl Export {
 impl Export {
     pub fn record(
         &self,
-        call: &Call,
+        mut call: Call,
         index: usize,
         status: StatusCode,
-        headers: &HeaderMap,
-        body: &[u8],
+        headers: HeaderMap,
+        body: Vec<u8>,
     ) {
-        self.post(
-            &self.capture,
-            || self.capture_fields.apply(json!({
-                "request_id":call.headers["x-request-id"].to_str().unwrap(),"hop":self.hop,"version":1,"upstream":(["A","B"][index]),"method":call.method.as_str(),
+        // At 1 MiB, handing work to the blocking pool delayed collector delivery.
+        const OFFLOAD_BYTES: usize = 2 * 1024 * 1024;
+        let keep_request = self.capture_fields.includes("request_base64");
+        if !keep_request {
+            // Gateway errors bypass capture_stream.
+            call.body = Bytes::new();
+        }
+        let offload =
+            self.offload_captures && body.len().saturating_add(call.body.len()) >= OFFLOAD_BYTES;
+        self.post_payload(&self.capture, || {
+            let fields = self.capture_fields.clone();
+            let hop = self.hop.clone();
+            let encode = move || fields.apply(json!({
+                "request_id":call.headers["x-request-id"].to_str().unwrap(),"hop":hop,"version":1,"upstream":(["A","B"][index]),"method":call.method.as_str(),
                 "target":call.target,"request_type":content_type(&call.headers),
-                "request_base64":self.capture_fields.includes("request_base64").then(|| STANDARD.encode(&call.body)),"status":status.as_u16(),
-                "response_type":content_type(headers),"response_base64":self.capture_fields.includes("response_base64").then(|| STANDARD.encode(body))
-            })),
-        );
+                "request_base64":keep_request.then(|| STANDARD.encode(&call.body)),"status":status.as_u16(),
+                "response_type":content_type(&headers),"response_base64":fields.includes("response_base64").then(|| STANDARD.encode(body))
+            }));
+            if offload {
+                Payload::LargeCapture(Box::new(encode))
+            } else {
+                Payload::Ready(encode())
+            }
+        });
     }
 }
 fn content_type(headers: &HeaderMap) -> Option<&str> {
@@ -277,41 +316,40 @@ pub fn capture_stream(
     // Use the decoded body size hint (zero for HEAD), not the raw header.
     let length = res.content_length();
     if length == Some(0) {
-        app.export.record(&call, index, status, &headers, &[]);
+        app.export.record(call, index, status, headers, Vec::new());
         return Body::empty();
     }
     // All recordings must fit the limit, even when the response bytes are omitted.
-    let state = (res, Some((app.limit, Vec::new())), app, call, slot);
+    let state = (res, Some((app.limit, Vec::new(), call)), app, slot);
     Body::from_stream(futures_util::stream::unfold(
         state,
-        move |(mut res, mut data, app, call, slot)| {
+        move |(mut res, mut data, app, slot)| {
             let headers = headers.clone();
             async move {
                 match res.chunk().await {
                     Ok(Some(chunk)) => {
-                        if let Some((remaining, buf)) = &mut data {
-                            if chunk.len() <= *remaining {
-                                *remaining -= chunk.len();
-                                if keep_response {
-                                    buf.extend_from_slice(&chunk);
-                                }
-                                if length == Some((app.limit - *remaining) as u64) {
-                                    app.export.record(&call, index, status, &headers, buf);
-                                    data = None;
-                                }
+                        if let Some((mut remaining, mut buf, call)) = data.take()
+                            && chunk.len() <= remaining
+                        {
+                            remaining -= chunk.len();
+                            if keep_response {
+                                buf.extend_from_slice(&chunk);
+                            }
+                            if length == Some((app.limit - remaining) as u64) {
+                                app.export.record(call, index, status, headers, buf);
                             } else {
-                                data = None;
+                                data = Some((remaining, buf, call));
                             }
                         }
-                        Some((Ok(chunk), (res, data, app, call, slot)))
+                        Some((Ok(chunk), (res, data, app, slot)))
                     }
                     Ok(None) => {
-                        if let Some((_, buf)) = data {
-                            app.export.record(&call, index, status, &headers, &buf);
+                        if let Some((_, buf, call)) = data {
+                            app.export.record(call, index, status, headers, buf);
                         }
                         None
                     }
-                    Err(e) => Some((Err(e), (res, None, app, call, slot))),
+                    Err(e) => Some((Err(e), (res, None, app, slot))),
                 }
             }
         },
