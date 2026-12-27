@@ -233,13 +233,13 @@ async fn shutdown() {
 }
 #[tokio::main]
 async fn main() {
-    let (stdout, drained) = setting("ASYNC_STDOUT", "false")
+    let (writers, drained) = setting("ASYNC_STDOUT", "false")
         .parse::<bool>()
         .expect("invalid ASYNC_STDOUT")
-        .then(telemetry::stdout_writer)
+        .then(telemetry::writers)
         .unzip();
     let app = App {
-        export: telemetry::Export::new(stdout),
+        export: telemetry::Export::new(writers),
         routes: Routes::parse(&setting("DEFAULT_POLICY", "{}"), &setting("ROUTES", "[]"))
             .expect("invalid routing"),
         upstream: [origin("SERVICE_A"), origin("SERVICE_B")],

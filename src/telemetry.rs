@@ -41,13 +41,14 @@ impl Fields {
 
 // Keep blocking pipe writes off Tokio, including its blocking pool, which
 // runtime shutdown would otherwise wait for indefinitely.
-pub fn stdout_writer() -> (SyncSender<String>, tokio::sync::oneshot::Receiver<()>) {
-    let (tx, rx) = sync_channel::<String>(256);
+fn writer<T: AsRef<str> + Send + 'static>(
+    mut out: impl Write + Send + 'static,
+) -> (SyncSender<T>, tokio::sync::oneshot::Receiver<()>) {
+    let (tx, rx) = sync_channel::<T>(256);
     let (done, drained) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
-        let mut out = std::io::stdout().lock();
         for line in rx {
-            if out.write_all(line.as_bytes()).is_err() {
+            if out.write_all(line.as_ref().as_bytes()).is_err() {
                 break;
             }
         }
@@ -56,8 +57,29 @@ pub fn stdout_writer() -> (SyncSender<String>, tokio::sync::oneshot::Receiver<()
     (tx, drained)
 }
 
+pub struct Writers {
+    stdout: SyncSender<String>,
+    stderr: SyncSender<&'static str>,
+}
+
+pub fn writers() -> (Writers, impl Future<Output = ()>) {
+    let (stdout, logs) = writer(std::io::stdout());
+    let (stderr, errors) = writer(std::io::stderr());
+    (Writers { stdout, stderr }, async move {
+        let _ = tokio::join!(logs, errors);
+    })
+}
+
+fn diagnostic(stderr: Option<&SyncSender<&'static str>>, line: &'static str) {
+    if let Some(stderr) = stderr {
+        let _ = stderr.try_send(line);
+    } else {
+        eprint!("{line}");
+    }
+}
+
 pub struct Export {
-    stdout: Option<SyncSender<String>>,
+    writers: Option<Writers>,
     hop: String,
     access_fields: Fields,
     capture_fields: Fields,
@@ -75,10 +97,10 @@ fn endpoint(key: &str) -> Option<Url> {
 }
 
 impl Export {
-    pub fn new(stdout: Option<SyncSender<String>>) -> Self {
+    pub fn new(writers: Option<Writers>) -> Self {
         let limit = number("MAX_EXPORTS", 32);
         Self {
-            stdout,
+            writers,
             hop: setting("PROXY_NAME", "edge"),
             access_fields: Fields::read(
                 "LOG_FIELDS",
@@ -126,10 +148,12 @@ impl Export {
 
     fn post(&self, target: &Option<Url>, build: impl FnOnce() -> Value) {
         let Some(url) = target.clone() else { return };
+        let stderr = self.writers.as_ref().map(|w| &w.stderr);
         let Ok(slot) = self.slots.clone().try_acquire_owned() else {
-            eprintln!("export capacity exhausted");
+            diagnostic(stderr, "export capacity exhausted\n");
             return;
         };
+        let stderr = stderr.cloned();
         let data = build();
         let client = self.client.clone();
         let connections = self.connections.clone();
@@ -145,11 +169,11 @@ impl Export {
                 }
             };
             let Ok(mut response) = client.post(url).json(&data).send().await else {
-                eprintln!("export failed");
+                diagnostic(stderr.as_ref(), "export failed\n");
                 return;
             };
             if !response.status().is_success() {
-                eprintln!("export failed");
+                diagnostic(stderr.as_ref(), "export failed\n");
                 return;
             }
             // Only drain small, known-length acknowledgements. Register before
@@ -181,9 +205,9 @@ impl Export {
         let event = json!({"hop":self.hop,"route":route,"upstream":service,"shadow":shadow,"status":status,"duration_ms":ms});
         if access.allows(status, rand::random_range(0..100)) {
             let event = self.access_fields.apply(event);
-            if let Some(stdout) = &self.stdout {
+            if let Some(writers) = &self.writers {
                 // Drop the newest stdout line on saturation or disconnection.
-                let _ = stdout.try_send(format!("{event}\n"));
+                let _ = writers.stdout.try_send(format!("{event}\n"));
             } else {
                 println!("{event}");
             }
