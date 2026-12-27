@@ -247,9 +247,11 @@ with proxy(failures, [{"path":"/mute","policy":{"capture":True,"access":{"percen
     assert [json.loads(e[3]) for e in events if e[1]=="/records"]==[{"rc":503,"out":"QQ=="}]
     assert len([e for e in events if e[1]=="/v1/metrics"])==3
 with proxy(failures, SERVICE_A="http://127.0.0.1:1", CAPTURE_URL=collector+"/records") as call:
-    assert call()[0]==502
+    assert call("/", "POST", b"\x00lost")[0] == 502
     eventually(lambda: len(events)==1)
-    assert json.loads(events[0][3])["status"]==502
+    record = json.loads(events[0][3])
+    assert record["status"] == 502 and record["response_base64"] == ""
+    assert base64.b64decode(record["request_base64"]) == b"\x00lost"
 print("PASS failure filters, mute, field aliases, unsampled metrics and connection failure")
 
 with proxy({"capture":True}, SERVICE_A=b, TRUST_REQUEST_ID="true", PROXY_NAME="tax",
@@ -280,7 +282,12 @@ for fields, expected in [
         assert call("/large", "POST", b"xx")[1] == b"Axx"
         assert call("/exact", "POST", b"\x00")[1] == b"A\x00"
         eventually(lambda: recordings() == [expected])
-print("PASS metadata and one-sided capture aliases at the response limit")
+    with proxy(failures, SERVICE_A="http://127.0.0.1:1", CAPTURE_URL=collector+"/records",
+               CAPTURE_FIELDS=json.dumps(fields)) as call:
+        assert call("/", "POST", b"\x00")[0] == 502
+        error = {"rc": 502, "in": "AA==", "out": ""}
+        eventually(lambda: recordings() == [{key: error[key] for key in expected}])
+print("PASS metadata and one-sided capture aliases at the response limit and on gateway errors")
 
 finish_stream = threading.Event()
 with proxy({"capture":True}, CAPTURE_URL=collector+"/records",

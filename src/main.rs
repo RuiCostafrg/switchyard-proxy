@@ -90,10 +90,18 @@ async fn send(app: &App, call: Call, index: usize) -> Result<reqwest::Response, 
     if u.as_str() != target {
         return Err(StatusCode::BAD_REQUEST);
     }
+    // Keep the exact length but prevent reqwest from retaining a replay copy
+    // while waiting for headers. Redirects are off and upstream is HTTP/1 only.
+    let body = reqwest::Body::from(call.body);
+    let body = if body.is_end_stream() {
+        body
+    } else {
+        reqwest::Body::wrap(body)
+    };
     app.client
         .request(call.method, u)
         .headers(call.headers)
-        .body(call.body)
+        .body(body)
         .send()
         .await
         .map_err(|e| {
@@ -158,7 +166,7 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Result<Response, St
         None => read.await,
     }
     .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
-    let call = Call {
+    let mut call = Call {
         method: parts.method,
         target: parts.uri.path_and_query().unwrap().to_string(),
         headers: parts.headers,
@@ -184,11 +192,15 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Result<Response, St
         });
     }
     let start = std::time::Instant::now();
-    let result = send(&app, call.clone(), index).await;
+    let capture = policy.capture && app.export.capture.is_some();
+    let upstream = call.clone();
+    if !capture || !app.export.captures_request_body() {
+        call.body = Bytes::new();
+    }
+    let result = send(&app, upstream, index).await;
     app.export
         .observe(route, access, index, false, status(&result), start);
-    let capture = policy.capture
-        && app.export.capture.is_some()
+    let capture = capture
         && policy
             .recording
             .allows(status(&result), rand::random_range(0..100));

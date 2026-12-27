@@ -212,6 +212,10 @@ impl Export {
 }
 
 impl Export {
+    pub fn captures_request_body(&self) -> bool {
+        self.capture_fields.includes("request_base64")
+    }
+
     pub fn record(
         &self,
         call: &Call,
@@ -225,7 +229,7 @@ impl Export {
             || self.capture_fields.apply(json!({
                 "request_id":call.headers["x-request-id"].to_str().unwrap(),"hop":self.hop,"version":1,"upstream":(["A","B"][index]),"method":call.method.as_str(),
                 "target":call.target,"request_type":content_type(&call.headers),
-                "request_base64":self.capture_fields.includes("request_base64").then(|| STANDARD.encode(&call.body)),"status":status.as_u16(),
+                "request_base64":self.captures_request_body().then(|| STANDARD.encode(&call.body)),"status":status.as_u16(),
                 "response_type":content_type(headers),"response_base64":self.capture_fields.includes("response_base64").then(|| STANDARD.encode(body))
             })),
         );
@@ -238,16 +242,13 @@ fn content_type(headers: &HeaderMap) -> Option<&str> {
 pub fn capture_stream(
     res: reqwest::Response,
     app: Arc<App>,
-    mut call: Call,
+    call: Call,
     index: usize,
     slot: tokio::sync::OwnedSemaphorePermit,
 ) -> Body {
     let headers = res.headers().clone();
     let status = res.status();
     let fields = &app.export.capture_fields;
-    if !fields.includes("request_base64") {
-        call.body = Bytes::new();
-    }
     let keep_response = fields.includes("response_base64");
     // All recordings must fit the limit, even when the response bytes are omitted.
     let state = (res, Some((app.limit, Vec::new())), app, call, slot);
