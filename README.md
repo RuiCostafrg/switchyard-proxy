@@ -35,6 +35,7 @@ SERVICE_A and SERVICE_B must be HTTP(S) origins without credentials or paths. LI
 
 | Setting | Default | Meaning |
 | --- | ---: | --- |
+| DOWNSTREAM_TCP_NODELAY | false | Set to true to request TCP_NODELAY on accepted client connections. This can reduce delayed ACK stalls for small streamed responses. It can also increase packet counts and slow large transfers. Benchmark with your traffic before enabling it. |
 | TIMEOUT_MS | 10000 | Upstream deadline including response transfer |
 | UPLOAD_TIMEOUT_MS | unset | Optional positive deadline in milliseconds for reading the entire request body after headers. Progress does not reset it. Expiry returns 408 and frees the request slot without forwarding. Allow enough time for legitimate slow clients to upload the largest accepted body. |
 | MAX_BODY_BYTES | 1048576 | Buffered request limit, excess returns 413 |

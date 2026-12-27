@@ -5,11 +5,15 @@ use axum::{
     extract::{Request, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
+    serve::{Listener, ListenerExt},
 };
 use reqwest::{Client, Url};
 use std::{env, sync::Arc, time::Duration};
 use switchyard_proxy::Routes;
-use tokio::sync::Semaphore;
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::Semaphore,
+};
 
 struct App {
     export: telemetry::Export,
@@ -221,6 +225,18 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Result<Response, St
     Ok(response)
 }
 
+fn downstream(
+    listener: TcpListener,
+    nodelay: bool,
+) -> impl Listener<Io = TcpStream, Addr = std::net::SocketAddr> {
+    listener.tap_io(move |stream| {
+        if nodelay {
+            // Keep serving with OS defaults if the socket option is unavailable.
+            let _ = stream.set_nodelay(true);
+        }
+    })
+}
+
 async fn shutdown() {
     #[cfg(unix)]
     {
@@ -262,11 +278,14 @@ async fn main() {
             Duration::from_millis(ms.get())
         }),
     };
-    let listener = tokio::net::TcpListener::bind(setting("LISTEN", "0.0.0.0:8080"))
+    let nodelay = setting("DOWNSTREAM_TCP_NODELAY", "false")
+        .parse::<bool>()
+        .expect("invalid DOWNSTREAM_TCP_NODELAY");
+    let listener = TcpListener::bind(setting("LISTEN", "0.0.0.0:8080"))
         .await
         .unwrap();
     let router = Router::new().fallback(proxy).with_state(Arc::new(app));
-    axum::serve(listener, router)
+    axum::serve(downstream(listener, nodelay), router)
         .with_graceful_shutdown(shutdown())
         .await
         .unwrap();
@@ -280,4 +299,18 @@ fn status(result: &Result<reqwest::Response, StatusCode>) -> u16 {
         Err(code) => *code,
     }
     .as_u16()
+}
+
+#[tokio::test]
+async fn downstream_nodelay_applies_to_each_accepted_socket() {
+    for enabled in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut listener = downstream(listener, enabled);
+        for _ in 0..2 {
+            let _client = TcpStream::connect(addr).await.unwrap();
+            let (stream, _) = listener.accept().await;
+            assert_eq!(stream.nodelay().unwrap(), enabled);
+        }
+    }
 }

@@ -274,6 +274,13 @@ pub fn capture_stream(
     let status = res.status();
     let fields = &app.export.capture_fields;
     let keep_response = fields.includes("response_base64");
+    // Hyper can stop polling as soon as the declared byte count is sent.
+    // Use the decoded body size hint (zero for HEAD), not the raw header.
+    let length = res.content_length();
+    if length == Some(0) {
+        app.export.record(&call, index, status, &headers, &[]);
+        return Body::empty();
+    }
     // All recordings must fit the limit, even when the response bytes are omitted.
     let state = (res, Some((app.limit, Vec::new())), app, call, slot);
     Body::from_stream(futures_util::stream::unfold(
@@ -288,6 +295,10 @@ pub fn capture_stream(
                                 *remaining -= chunk.len();
                                 if keep_response {
                                     buf.extend_from_slice(&chunk);
+                                }
+                                if length == Some((app.limit - *remaining) as u64) {
+                                    app.export.record(&call, index, status, &headers, buf);
+                                    data = None;
                                 }
                             } else {
                                 data = None;
