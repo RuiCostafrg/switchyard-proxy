@@ -35,7 +35,13 @@ class Dummy(BaseHTTPRequestHandler):
         self.send_header("Set-Cookie", "b=2")
         if self.path == "/truncated":
             self.send_header("Content-Length", "10")
+        if self.path == "/fixed":
+            self.send_header("Content-Length", str(len(name.encode()) + len(body)))
+        if self.path == "/empty":
+            self.send_header("Content-Length", "0")
         self.end_headers()
+        if self.command == "HEAD" or self.path == "/empty":
+            return
         if self.path == "/stream":
             self.wfile.write(b"A")
             assert finish_stream.wait(5)
@@ -47,6 +53,7 @@ class Dummy(BaseHTTPRequestHandler):
             pass
 
     do_POST = do_GET
+    do_HEAD = do_GET
 
     def log_message(self, *args):
         pass
@@ -305,6 +312,16 @@ with proxy({"capture":True}, CAPTURE_URL=collector+"/records",
     conn.close()
     eventually(lambda: recordings() == [{"path":"/stream"}])
 print("PASS metadata capture waits for EOF, holds capacity and skips broken streams")
+
+with proxy({"capture":True}, CAPTURE_URL=collector+"/records") as call:
+    assert call("/fixed", "POST", b"\x00")[1] == b"A\x00"
+    assert call("/empty")[1] == b""
+    assert call("/fixed", "HEAD")[1] == b""
+    eventually(lambda: len(recordings()) >= 3)
+    assert sorted((r["method"], r["target"], r["response_base64"]) for r in recordings()) == [
+        ("GET", "/empty", ""), ("HEAD", "/fixed", ""), ("POST", "/fixed", "QQA=")
+    ]
+print("PASS fixed-length capture including zero bytes and HEAD")
 
 def fill_pipe(wr):
     os.set_blocking(wr, False)
