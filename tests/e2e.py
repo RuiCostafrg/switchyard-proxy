@@ -4,7 +4,9 @@ from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
 import os
+import select
 import socket
+import tempfile
 import subprocess
 import threading
 import time
@@ -69,7 +71,7 @@ def eventually(check):
 
 
 @contextlib.contextmanager
-def proxy(policy=None, routes=None, stdout=None, **extra):
+def proxy(policy=None, routes=None, stdout=None, stderr=None, **extra):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -77,7 +79,7 @@ def proxy(policy=None, routes=None, stdout=None, **extra):
                LISTEN=f"127.0.0.1:{port}", DEFAULT_POLICY=json.dumps(policy or {}),
                ROUTES=json.dumps(routes or []))
     env.update(extra)
-    proc = subprocess.Popen([os.path.join(os.getenv("CARGO_TARGET_DIR","target"), "debug", "switchyard-proxy")], env=env, stdout=stdout)
+    proc = subprocess.Popen([os.path.join(os.getenv("CARGO_TARGET_DIR","target"), "debug", "switchyard-proxy")], env=env, stdout=stdout, stderr=stderr)
     def ready():
         assert proc.poll() is None
         with socket.socket() as s:
@@ -395,3 +397,34 @@ with ThreadingHTTPServer(("127.0.0.1", 0), AckCollector) as server:
         assert [status for _, status in acknowledgements] == [200, 503, 200]
     server.shutdown()
 print("PASS exporter reuses delayed acknowledgements and yields stalled reads")
+
+# On one worker, the log takes the only slot before the metric tries to post.
+exports = dict(TOKIO_WORKER_THREADS="1", MAX_EXPORTS="1",
+               FLUENT_BIT_URL=collector+"/fail", OTEL_EXPORTER_OTLP_ENDPOINT=collector)
+for mode in ({}, {"ASYNC_STDOUT":"true"}):
+    rd, wr = os.pipe()
+    with os.fdopen(rd, "rb", buffering=0) as reader, os.fdopen(wr, "wb") as writer:
+        with proxy(stderr=writer, **exports, **mode) as call:
+            assert call()[:2] == (200, b"A")
+            for line in (b"export capacity exhausted\n", b"export failed\n"):
+                assert select.select([reader], [], [], 3)[0]
+                assert reader.readline() == line
+        writer.close()
+        assert reader.read() == b""
+print("PASS synchronous and async exporter diagnostics")
+
+rd, wr = os.pipe()
+with os.fdopen(rd, "rb") as reader, os.fdopen(wr, "wb") as writer:
+    size = fill_pipe(wr)
+    with tempfile.TemporaryFile() as logs:
+        with proxy(stdout=logs, stderr=writer, ASYNC_STDOUT="true", **exports) as call:
+            for _ in range(260):
+                assert call()[:2] == (200, b"A")
+        logs.seek(0)
+        assert [json.loads(line)["status"] for line in logs] == [200] * 260
+    assert reader.read(size) == b"x" * size
+    reader.close()
+    with proxy(stderr=writer, ASYNC_STDOUT="true", **exports) as call:
+        assert call()[:2] == (200, b"A")
+        assert call("/fail")[:2] == (503, b"A")
+print("PASS full and closed stderr, independent stdout and bounded shutdown")
