@@ -94,6 +94,7 @@ pub struct Export {
     logs: Option<Url>,
     pub capture: Option<Url>,
     slots: Arc<Semaphore>,
+    metrics_slots: Option<Arc<Semaphore>>,
     connections: Arc<Semaphore>,
     stop_reading: Arc<tokio::sync::Notify>,
 }
@@ -105,6 +106,13 @@ fn endpoint(key: &str) -> Option<Url> {
 impl Export {
     pub fn new(writers: Option<Writers>) -> Self {
         let limit = number("MAX_EXPORTS", 32);
+        let metrics_slots = env::var("MAX_OTLP_EXPORTS").ok().map(|raw| {
+            let sublimit: usize = raw
+                .parse()
+                .expect("MAX_OTLP_EXPORTS expected positive integer");
+            assert!(sublimit > 0, "MAX_OTLP_EXPORTS must be positive");
+            Arc::new(Semaphore::new(sublimit))
+        });
         Self {
             writers,
             hop: setting("PROXY_NAME", "edge"),
@@ -150,18 +158,33 @@ impl Export {
             logs: endpoint("FLUENT_BIT_URL"),
             capture: endpoint("CAPTURE_URL"),
             slots: Arc::new(Semaphore::new(limit)),
+            metrics_slots,
             connections: Arc::new(Semaphore::new(limit)),
             stop_reading: Arc::default(),
         }
     }
 
     fn post(&self, target: &Option<Url>, build: impl FnOnce() -> Value) {
-        self.post_payload(target, || Payload::Ready(build()));
+        self.post_payload(target, false, || Payload::Ready(build()));
     }
 
-    fn post_payload(&self, target: &Option<Url>, build: impl FnOnce() -> Payload) {
+    fn post_metrics(&self, target: &Option<Url>, build: impl FnOnce() -> Value) {
+        self.post_payload(target, true, || Payload::Ready(build()));
+    }
+
+    fn post_payload(&self, target: &Option<Url>, metrics: bool, build: impl FnOnce() -> Payload) {
         let Some(url) = target.clone() else { return };
         let stderr = self.writers.as_ref().map(|w| &w.stderr);
+        let metrics_slot = match (&self.metrics_slots, metrics) {
+            (Some(slots), true) => match slots.clone().try_acquire_owned() {
+                Ok(slot) => Some(slot),
+                Err(_) => {
+                    diagnostic(stderr, "export capacity exhausted\n");
+                    return;
+                }
+            },
+            _ => None,
+        };
         let Ok(slot) = self.slots.clone().try_acquire_owned() else {
             diagnostic(stderr, "export capacity exhausted\n");
             return;
@@ -206,6 +229,7 @@ impl Export {
             if matches!(response.content_length(), Some(1..=4096)) {
                 let cancelled = stop_reading.notified();
                 drop(slot);
+                drop(metrics_slot);
                 tokio::select! {
                     _ = cancelled => {}
                     _ = tokio::time::sleep(Duration::from_millis(50)) => {}
@@ -240,22 +264,24 @@ impl Export {
         if self.metrics.is_none() {
             return;
         }
-        let attrs: Vec<_> = [
-            ("hop", self.hop.clone()),
-            ("route", route.to_owned()),
-            ("upstream", service.into()),
-            ("shadow", shadow.to_string()),
-            ("status", status.to_string()),
-        ]
-        .into_iter()
-        .map(|(k, v)| json!({"key":k,"value":{"stringValue":v}}))
-        .collect();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let point = json!({"attributes":attrs,"timeUnixNano":now.to_string(),"startTimeUnixNano":now.saturating_sub(start.elapsed().as_nanos()).to_string(),"count":"1","sum":ms,"bucketCounts":["1"]});
-        self.post(&self.metrics, || json!({"resourceMetrics":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"switchyard-proxy"}}]},"scopeMetrics":[{"metrics":[{"name":"switchyard.upstream.duration","unit":"ms","histogram":{"aggregationTemporality":1,"dataPoints":[point]}}]}]}]}));
+        self.post_metrics(&self.metrics, || {
+            let attrs: Vec<_> = [
+                ("hop", self.hop.clone()),
+                ("route", route.to_owned()),
+                ("upstream", service.into()),
+                ("shadow", shadow.to_string()),
+                ("status", status.to_string()),
+            ]
+            .into_iter()
+            .map(|(k, v)| json!({"key":k,"value":{"stringValue":v}}))
+            .collect();
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let point = json!({"attributes":attrs,"timeUnixNano":now.to_string(),"startTimeUnixNano":now.saturating_sub(start.elapsed().as_nanos()).to_string(),"count":"1","sum":ms,"bucketCounts":["1"]});
+            json!({"resourceMetrics":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"switchyard-proxy"}}]},"scopeMetrics":[{"metrics":[{"name":"switchyard.upstream.duration","unit":"ms","histogram":{"aggregationTemporality":1,"dataPoints":[point]}}]}]}]})
+        });
     }
 }
 
@@ -281,7 +307,7 @@ impl Export {
         }
         let offload =
             self.offload_captures && body.len().saturating_add(call.body.len()) >= OFFLOAD_BYTES;
-        self.post_payload(&self.capture, || {
+        self.post_payload(&self.capture, false, || {
             let fields = self.capture_fields.clone();
             let hop = self.hop.clone();
             let encode = move || fields.apply(json!({
@@ -371,5 +397,83 @@ mod tests {
         let _held = export.slots.try_acquire().unwrap();
         let target = Some(Url::parse("http://localhost/capture").unwrap());
         export.post(&target, || panic!("built a payload without an export slot"));
+    }
+
+    #[test]
+    fn saturated_metrics_skips_payload_construction_and_keeps_global_slot() {
+        let mut export = Export::new(None);
+        export.metrics_slots = Some(Arc::new(Semaphore::new(1)));
+        let _held = export
+            .metrics_slots
+            .as_ref()
+            .unwrap()
+            .try_acquire()
+            .unwrap();
+        let target = Some(Url::parse("http://localhost/v1/metrics").unwrap());
+        let before = export.slots.available_permits();
+        export.post_metrics(&target, || {
+            panic!("built a metric payload without a metrics slot")
+        });
+        assert_eq!(export.slots.available_permits(), before);
+    }
+
+    #[test]
+    fn global_ceiling_still_rejects_metrics_below_metrics_sublimit() {
+        let mut export = Export::new(None);
+        export.metrics_slots = Some(Arc::new(Semaphore::new(2)));
+        export.slots = Arc::new(Semaphore::new(1));
+        let _held = export.slots.try_acquire().unwrap();
+        let target = Some(Url::parse("http://localhost/v1/metrics").unwrap());
+        export.post_metrics(&target, || {
+            panic!("built a metric payload without a global slot")
+        });
+        assert_eq!(
+            export.metrics_slots.as_ref().unwrap().available_permits(),
+            2
+        );
+    }
+
+    #[test]
+    fn metrics_sublimit_is_unset_by_default() {
+        assert!(Export::new(None).metrics_slots.is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_metric_export_releases_sublimit_and_global_permits() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n",
+                        )
+                        .await;
+                });
+            }
+        });
+        let mut export = Export::new(None);
+        export.metrics_slots = Some(Arc::new(Semaphore::new(1)));
+        export.slots = Arc::new(Semaphore::new(1));
+        let target = Some(Url::parse(&format!("http://{addr}/v1/metrics")).unwrap());
+        export.post_metrics(&target, || json!({"resourceMetrics":[]}));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while export.slots.available_permits() != 1
+            || export.metrics_slots.as_ref().unwrap().available_permits() != 1
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "failed export leaked permits"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        server.abort();
     }
 }
