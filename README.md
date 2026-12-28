@@ -38,11 +38,14 @@ SERVICE_A and SERVICE_B must be HTTP(S) origins without credentials or paths. LI
 | DOWNSTREAM_TCP_NODELAY | false | Set to true to request TCP_NODELAY on accepted client connections. This can reduce delayed ACK stalls for small streamed responses. It can also increase packet counts and slow large transfers. Benchmark with your traffic before enabling it. |
 | UPSTREAM_MAX_IDLE_PER_HOST | unset | Optional non-negative cap on idle connections kept per upstream host for reuse. Unset keeps the client default. 0 disables idle upstream reuse. It does not limit active requests. |
 | TIMEOUT_MS | 10000 | Upstream deadline including response transfer |
+| SHADOW_TIMEOUT_MS | unset | Optional positive deadline in milliseconds for mirrors only, covering connection, headers and response body. Defaults to TIMEOUT_MS. |
 | UPLOAD_TIMEOUT_MS | unset | Optional positive deadline in milliseconds for reading the entire request body after headers. Progress does not reset it. Expiry returns 408 and frees the request slot without forwarding. Allow enough time for legitimate slow clients to upload the largest accepted body. |
 | RELEASE_UPLOAD_BUFFERS | false | Set to `true` to release buffered uploads after transmission while waiting for upstream headers. Applies to primary and shadow requests only when recording does not need the request body. Uploads are still buffered before forwarding. This disables replay for those bodies and can increase peak memory or latency. Measure with your workload before enabling. |
 | MAX_BODY_BYTES | 1048576 | Buffered request limit, excess returns 413 |
 | MAX_REQUESTS | 64 | Concurrent handlers through upstream headers, excess returns 503 |
 | MAX_SHADOWS | 16 | In-flight mirrors per replica, excess dropped |
+
+A shorter shadow deadline frees a MAX_SHADOWS slot by abandoning a slow mirror. It can reduce completed mirrors and connection reuse. Timeout does not guarantee cancellation upstream or undo writes. Observations still report status at headers (504 on timeout before headers). A timeout while draining the body does not change that status.
 
 Responses stream to clients. No automatic failover or redirect following. A failed upstream returns 502, a timeout before headers returns 504. After headers a failed stream terminates. Use an ingress with client timeouts and connection limits. WebSockets, CONNECT, trailers, streaming uploads and URLs requiring normalization are unsupported. Rules use the encoded path and are not an authorization boundary.
 
