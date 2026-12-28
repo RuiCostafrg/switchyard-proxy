@@ -260,6 +260,10 @@ impl Export {
 }
 
 impl Export {
+    pub fn captures_request_body(&self) -> bool {
+        self.capture_fields.includes("request_base64")
+    }
+
     pub fn record(
         &self,
         mut call: Call,
@@ -270,7 +274,7 @@ impl Export {
     ) {
         // At 1 MiB, handing work to the blocking pool delayed collector delivery.
         const OFFLOAD_BYTES: usize = 2 * 1024 * 1024;
-        let keep_request = self.capture_fields.includes("request_base64");
+        let keep_request = self.captures_request_body();
         if !keep_request {
             // Gateway errors bypass capture_stream.
             call.body = Bytes::new();
@@ -308,7 +312,7 @@ pub fn capture_stream(
     let headers = res.headers().clone();
     let status = res.status();
     let fields = &app.export.capture_fields;
-    if !fields.includes("request_base64") {
+    if !app.export.captures_request_body() {
         call.body = Bytes::new();
     }
     let keep_response = fields.includes("response_base64");

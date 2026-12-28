@@ -21,6 +21,7 @@ struct App {
     upstream: [String; 2],
     client: Client,
     writes: bool,
+    release_upload_buffers: bool,
     trust_id: bool,
     shadows: Arc<Semaphore>,
     captures: Arc<Semaphore>,
@@ -88,16 +89,29 @@ struct Call {
     headers: HeaderMap,
     body: Bytes,
 }
-async fn send(app: &App, call: Call, index: usize) -> Result<reqwest::Response, StatusCode> {
+async fn send(
+    app: &App,
+    call: Call,
+    index: usize,
+    one_shot: bool,
+) -> Result<reqwest::Response, StatusCode> {
     let target = format!("{}{}", app.upstream[index], call.target);
     let u = Url::parse(&target).map_err(|_| StatusCode::BAD_REQUEST)?;
     if u.as_str() != target {
         return Err(StatusCode::BAD_REQUEST);
     }
+    // Keep the exact length but prevent reqwest from retaining a replay copy
+    // while waiting for headers. Redirects are off and upstream is HTTP/1 only.
+    let body = reqwest::Body::from(call.body);
+    let body = if one_shot {
+        reqwest::Body::wrap(body)
+    } else {
+        body
+    };
     app.client
         .request(call.method, u)
         .headers(call.headers)
-        .body(call.body)
+        .body(body)
         .send()
         .await
         .map_err(|e| {
@@ -162,12 +176,16 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Result<Response, St
         None => read.await,
     }
     .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
-    let call = Call {
+    let mut call = Call {
         method: parts.method,
         target: parts.uri.path_and_query().unwrap().to_string(),
         headers: parts.headers,
         body,
     };
+    let capture = policy.capture && app.export.capture.is_some();
+    let one_shot = app.release_upload_buffers
+        && !call.body.is_empty()
+        && (!capture || !app.export.captures_request_body());
     if policy.mirror(call.method.as_str(), app.writes)
         && let Ok(slot) = app.shadows.clone().try_acquire_owned()
     {
@@ -179,7 +197,7 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Result<Response, St
         tokio::spawn(async move {
             let _slot = slot;
             let start = std::time::Instant::now();
-            let result = send(&app, copy, 1 - index).await;
+            let result = send(&app, copy, 1 - index, one_shot).await;
             app.export
                 .observe(&route, access, 1 - index, true, status(&result), start);
             if let Ok(mut res) = result {
@@ -188,11 +206,14 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Result<Response, St
         });
     }
     let start = std::time::Instant::now();
-    let result = send(&app, call.clone(), index).await;
+    let upstream = call.clone();
+    if one_shot {
+        call.body = Bytes::new();
+    }
+    let result = send(&app, upstream, index, one_shot).await;
     app.export
         .observe(route, access, index, false, status(&result), start);
-    let capture = policy.capture
-        && app.export.capture.is_some()
+    let capture = capture
         && policy
             .recording
             .allows(status(&result), rand::random_range(0..100));
@@ -253,6 +274,9 @@ async fn main() {
         upstream: [origin("SERVICE_A"), origin("SERVICE_B")],
         trust_id: setting("TRUST_REQUEST_ID", "false").parse().unwrap(),
         writes: setting("SHADOW_WRITES", "false").parse().unwrap(),
+        release_upload_buffers: setting("RELEASE_UPLOAD_BUFFERS", "false")
+            .parse()
+            .expect("invalid RELEASE_UPLOAD_BUFFERS"),
         client: Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
