@@ -283,21 +283,32 @@ def recordings():
     return [json.loads(e[3]) for e in events if e[0] == "collector"]
 
 
-for fields, expected in [
-    ({"status":"rc"}, {"rc":200}),
-    ({"request_base64":"in"}, {"in":"AA=="}),
-    ({"response_base64":"out"}, {"out":"QQA="}),
-]:
-    with proxy({"capture":True}, CAPTURE_URL=collector+"/records",
-               CAPTURE_FIELDS=json.dumps(fields), MAX_BODY_BYTES="2") as call:
-        assert call("/large", "POST", b"xx")[1] == b"Axx"
-        assert call("/exact", "POST", b"\x00")[1] == b"A\x00"
-        eventually(lambda: recordings() == [expected])
-    with proxy(failures, SERVICE_A="http://127.0.0.1:1", CAPTURE_URL=collector+"/records",
-               CAPTURE_FIELDS=json.dumps(fields)) as call:
-        assert call("/", "POST", b"\x00")[0] == 502
-        error = {"rc": 502, "in": "AA==", "out": ""}
-        eventually(lambda: recordings() == [{key: error[key] for key in expected}])
+with proxy({"shadow":True}, SHADOW_WRITES="true", RELEASE_UPLOAD_BUFFERS="true") as call:
+    payload = bytes(range(256))
+    assert call("/upload", "POST", payload)[1] == b"A" + payload
+    eventually(lambda: len(events) == 2)
+    assert sorted(e[0] for e in events) == ["A", "B"]
+    for _, _, headers, body in events:
+        assert body == payload and headers["Content-Length"] == "256"
+        assert "Transfer-Encoding" not in headers
+print("PASS one-shot binary upload to primary and shadow")
+
+for release in ("false", "true"):
+    for fields, expected in [
+        ({"status":"rc"}, {"rc":200}),
+        ({"request_base64":"in"}, {"in":"AA=="}),
+        ({"response_base64":"out"}, {"out":"QQA="}),
+    ]:
+        with proxy({"capture":True}, CAPTURE_URL=collector+"/records",
+                   RELEASE_UPLOAD_BUFFERS=release, CAPTURE_FIELDS=json.dumps(fields), MAX_BODY_BYTES="2") as call:
+            assert call("/large", "POST", b"xx")[1] == b"Axx"
+            assert call("/exact", "POST", b"\x00")[1] == b"A\x00"
+            eventually(lambda: recordings() == [expected])
+        with proxy(failures, SERVICE_A="http://127.0.0.1:1", CAPTURE_URL=collector+"/records",
+                   RELEASE_UPLOAD_BUFFERS=release, CAPTURE_FIELDS=json.dumps(fields)) as call:
+            assert call("/", "POST", b"\x00")[0] == 502
+            error = {"rc": 502, "in": "AA==", "out": ""}
+            eventually(lambda: recordings() == [{key: error[key] for key in expected}])
 print("PASS metadata and one-sided capture aliases at the response limit and on gateway errors")
 
 large_body = bytes(range(256)) * 4096
