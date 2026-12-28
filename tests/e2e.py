@@ -188,6 +188,15 @@ with proxy({"b_percent":100, "shadow":True}, SHADOW_TIMEOUT_MS="250", TIMEOUT_MS
     assert call("/slow", body=b"payload")[:2] == (200, b"Bpayload")
 print("PASS shadow deadline covers headers and body, preserves observations and primary deadline")
 
+shadow_closed = threading.Event()
+with proxy({"shadow": True}, EXPORT_DRAIN_MS="3000") as call:
+    assert call("/stall-headers")[:2] == (200, b"A")
+    eventually(lambda: any(n == "B" for n, *_ in events))
+    start = time.monotonic()
+assert time.monotonic() - start < 1.5
+assert shadow_closed.wait(2)
+print("PASS idle export drain does not wait for a detached shadow")
+
 with proxy({"b_percent":50}) as call:
     assert {call()[1] for _ in range(60)} == {b"A", b"B"}
 with proxy({"b_percent":100}, TIMEOUT_MS="100", MAX_BODY_BYTES="2") as call:
@@ -619,6 +628,30 @@ metric_url = f"http://127.0.0.1:{metric_server.server_port}"
 def diagnostic_bytes(file):
     return os.pread(file.fileno(), 65536, 0)
 
+
+# Terminate while the collector still owes a response. A late failure must
+# reach the async writer, and a stuck collector must respect the drain budget.
+for mode in ("false", "true"):
+    metric_server.reset(delay=.25, status=503)
+    with tempfile.TemporaryFile() as errors:
+        with proxy({"capture": True}, CAPTURE_URL=metric_url, EXPORT_DRAIN_MS="2000",
+                   ASYNC_STDOUT=mode, stderr=errors) as call:
+            assert call("/last")[:2] == (200, b"A")
+        assert diagnostic_bytes(errors) == b"export failed\n"
+        record = json.loads(metric_server.received[0][1])
+        assert record["target"] == "/last" and record["response_base64"] == "QQ=="
+
+release = metric_server.reset(hold=True)
+try:
+    with proxy(FLUENT_BIT_URL=metric_url, EXPORT_DRAIN_MS="150") as call:
+        assert call()[:2] == (200, b"A")
+        eventually(lambda: metric_server.active == 1)
+        start = time.monotonic()
+    assert .12 <= time.monotonic() - start < 1.5
+finally:
+    release.set()
+eventually(lambda: metric_server.completed == 1)
+print("PASS shutdown waits for capture diagnostics and bounds stalled HTTP exports")
 
 release = metric_server.reset(hold=True)
 with proxy(

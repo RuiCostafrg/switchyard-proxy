@@ -321,11 +321,20 @@ async fn main() {
     let listener = TcpListener::bind(setting("LISTEN", "0.0.0.0:8080"))
         .await
         .unwrap();
+    let export_drain = env::var("EXPORT_DRAIN_MS").ok().map(|value| {
+        (
+            timeout_ms("EXPORT_DRAIN_MS", &value),
+            app.export.shutdown_drain(),
+        )
+    });
     let router = Router::new().fallback(proxy).with_state(Arc::new(app));
     axum::serve(downstream(listener, nodelay), router)
         .with_graceful_shutdown(shutdown())
         .await
         .unwrap();
+    if let Some((budget, drain)) = export_drain {
+        let _ = tokio::time::timeout(budget, drain).await;
+    }
     if let Some(drained) = drained {
         let _ = tokio::time::timeout(Duration::from_secs(1), drained).await;
     }
