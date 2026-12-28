@@ -266,13 +266,16 @@ fn content_type(headers: &HeaderMap) -> Option<&str> {
 pub fn capture_stream(
     res: reqwest::Response,
     app: Arc<App>,
-    call: Call,
+    mut call: Call,
     index: usize,
     slot: tokio::sync::OwnedSemaphorePermit,
 ) -> Body {
     let headers = res.headers().clone();
     let status = res.status();
     let fields = &app.export.capture_fields;
+    if !app.export.captures_request_body() {
+        call.body = Bytes::new();
+    }
     let keep_response = fields.includes("response_base64");
     // Hyper can stop polling as soon as the declared byte count is sent.
     // Use the decoded body size hint (zero for HEAD), not the raw header.
