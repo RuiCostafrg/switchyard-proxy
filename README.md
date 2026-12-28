@@ -58,6 +58,8 @@ For fixture recording, configure CAPTURE_URL to a trusted external HTTP JSON rec
 
 MAX_CAPTURES (16) limits concurrent recording streams. MAX_EXPORTS (32) limits concurrent HTTP deliveries with a three-second timeout. Delivery is best effort. Saturation, shutdown, disconnection, oversized responses or receiver errors can lose records. Capacity-plan memory for buffered requests, shadow copies, recordings and encoded exports. Monitor receiver health and stderr.
 
+Set `OFFLOAD_LARGE_CAPTURES=true` to move Base64 encoding and JSON serialization to Tokio’s blocking pool when selected request and response bodies total at least 2 MiB. The default is false. This can reduce delays for other requests while a large capture finishes, but delivery can take longer. Each job holds a MAX_EXPORTS slot from admission through delivery. Preparation time is outside the three-second HTTP timeout. Concurrent encoders can increase CPU and memory use.
+
 ## Docker and Kubernetes
 
 ```sh
