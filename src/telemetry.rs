@@ -350,15 +350,16 @@ pub fn capture_stream(
         return Body::empty();
     }
     // All recordings must fit the limit, even when the response bytes are omitted.
-    let state = (res, Some((app.limit, Vec::new(), call)), app, slot);
+    // Overflow drops the permit with the buffer while forwarding continues.
+    let state = (res, Some((app.limit, Vec::new(), call, slot)), app);
     Body::from_stream(futures_util::stream::unfold(
         state,
-        move |(mut res, mut data, app, slot)| {
+        move |(mut res, mut data, app)| {
             let headers = headers.clone();
             async move {
                 match res.chunk().await {
                     Ok(Some(chunk)) => {
-                        if let Some((mut remaining, mut buf, call)) = data.take()
+                        if let Some((mut remaining, mut buf, call, slot)) = data.take()
                             && chunk.len() <= remaining
                         {
                             remaining -= chunk.len();
@@ -368,18 +369,18 @@ pub fn capture_stream(
                             if length == Some((app.limit - remaining) as u64) {
                                 app.export.record(call, index, status, headers, buf);
                             } else {
-                                data = Some((remaining, buf, call));
+                                data = Some((remaining, buf, call, slot));
                             }
                         }
-                        Some((Ok(chunk), (res, data, app, slot)))
+                        Some((Ok(chunk), (res, data, app)))
                     }
                     Ok(None) => {
-                        if let Some((_, buf, call)) = data {
+                        if let Some((_, buf, call, _slot)) = data {
                             app.export.record(call, index, status, headers, buf);
                         }
                         None
                     }
-                    Err(e) => Some((Err(e), (res, None, app, slot))),
+                    Err(e) => Some((Err(e), (res, None, app))),
                 }
             }
         },

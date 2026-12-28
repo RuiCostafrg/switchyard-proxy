@@ -39,12 +39,25 @@ class Dummy(BaseHTTPRequestHandler):
             return
         if self.path == "/slow" and name == "B":
             time.sleep(1)
+        if self.path == "/chunked-stream":
+            self.protocol_version = "HTTP/1.1"
         self.send_response(503 if self.path == "/fail" else 302 if self.path == "/redirect" else 200)
         self.send_header("Location", "/elsewhere")
         self.send_header("Connection", "X-Remove")
         self.send_header("X-Remove", "bad")
         self.send_header("Set-Cookie", "a=1")
         self.send_header("Set-Cookie", "b=2")
+        if self.path == "/chunked-stream":
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            self.wfile.write(b"1\r\nA\r\n")
+            assert cross_limit.wait(5)
+            self.wfile.write(b"1\r\nB\r\n")
+            assert finish_stream.wait(5)
+            self.wfile.write(b"1\r\nC\r\n0\r\n\r\n")
+            return
+        if self.path == "/fixed-stream":
+            self.send_header("Content-Length", "2")
         if self.path == "/truncated":
             self.send_header("Content-Length", "10")
         if self.path == "/fixed":
@@ -54,7 +67,7 @@ class Dummy(BaseHTTPRequestHandler):
         self.end_headers()
         if self.command == "HEAD" or self.path == "/empty":
             return
-        if self.path == "/stream":
+        if self.path in ("/stream", "/fixed-stream"):
             self.wfile.write(b"A")
             assert finish_stream.wait(5)
             self.wfile.write(b"B")
@@ -387,6 +400,30 @@ with proxy({"capture":True}, CAPTURE_URL=collector+"/records",
     conn.close()
     eventually(lambda: recordings() == [{"path":"/stream"}])
 print("PASS metadata capture waits for EOF, holds capacity and skips broken streams")
+
+for path in ("/fixed-stream", "/chunked-stream"):
+    finish_stream = threading.Event()
+    cross_limit = threading.Event()
+    with proxy({"capture":True}, CAPTURE_URL=collector+"/records", MAX_BODY_BYTES="1",
+               CAPTURE_FIELDS='{"target":"path"}', MAX_CAPTURES="1") as call:
+        conn = http.client.HTTPConnection(call.address, timeout=3)
+        conn.request("GET", path)
+        res = conn.getresponse()
+        try:
+            assert res.read(1) == b"A"
+            if path == "/chunked-stream":
+                assert call("/busy")[1] == b"A"
+                cross_limit.set()
+                assert res.read(1) == b"B"
+            assert call("/eligible")[1] == b"A"
+            eventually(lambda: recordings() == [{"path":"/eligible"}])
+        finally:
+            cross_limit.set()
+            finish_stream.set()
+        assert res.read() == (b"C" if path == "/chunked-stream" else b"B")
+        conn.close()
+        assert recordings() == [{"path":"/eligible"}]
+print("PASS oversized streams free capture capacity before EOF")
 
 with proxy({"capture":True}, CAPTURE_URL=collector+"/records") as call:
     assert call("/fixed", "POST", b"\x00")[1] == b"A\x00"
