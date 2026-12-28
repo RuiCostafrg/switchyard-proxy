@@ -27,6 +27,16 @@ class Dummy(BaseHTTPRequestHandler):
             response=conn.getresponse()
             body=response.read()
             conn.close()
+        if name == "B" and self.path in ("/stall-headers", "/stall-body"):
+            if self.path == "/stall-body":
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"x")
+            self.connection.settimeout(4)
+            if self.connection.recv(1) == b"":
+                shadow_closed.set()
+            return
         if self.path == "/slow" and name == "B":
             time.sleep(1)
         if self.path == "/chunked-stream":
@@ -161,6 +171,22 @@ with proxy({"shadow":True}, SHADOW_WRITES="true", MAX_SHADOWS="1") as call:
     time.sleep(.1)
     assert len(events)==3 and all(e[3]==b"x" for e in events[:2])
 print("PASS write opt-in, slow shadow isolation and capacity")
+
+for path, status in [("/stall-headers", 504), ("/stall-body", 200)]:
+    shadow_closed = threading.Event()
+    with proxy({"shadow":True}, MAX_SHADOWS="1", SHADOW_TIMEOUT_MS="250",
+               TIMEOUT_MS="5000", FLUENT_BIT_URL=collector+"/logs") as call:
+        assert call(path)[:2] == (200, b"A")
+        assert shadow_closed.wait(2)
+        eventually(lambda: sum(p == "/logs" for _, p, _, _ in events) == 2)
+        logs = [json.loads(data) for _, p, _, data in events if p == "/logs"]
+        assert [log["status"] for log in logs if log["shadow"]] == [status]
+        assert call("/probe")[:2] == (200, b"A")
+        eventually(lambda: any(n == "B" and p == "/probe" for n, p, _, _ in events))
+
+with proxy({"b_percent":100, "shadow":True}, SHADOW_TIMEOUT_MS="250", TIMEOUT_MS="5000") as call:
+    assert call("/slow", body=b"payload")[:2] == (200, b"Bpayload")
+print("PASS shadow deadline covers headers and body, preserves observations and primary deadline")
 
 with proxy({"b_percent":50}) as call:
     assert {call()[1] for _ in range(60)} == {b"A", b"B"}

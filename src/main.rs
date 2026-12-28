@@ -24,6 +24,7 @@ struct App {
     release_upload_buffers: bool,
     trust_id: bool,
     shadows: Arc<Semaphore>,
+    shadow_timeout: Option<Duration>,
     captures: Arc<Semaphore>,
     requests: Semaphore,
     limit: usize,
@@ -39,6 +40,12 @@ fn number(name: &str, fallback: usize) -> usize {
         .expect("expected positive integer");
     assert!(n > 0, "{name} must be positive");
     n
+}
+fn timeout_ms(name: &str, value: &str) -> Duration {
+    let ms = value
+        .parse::<std::num::NonZeroU64>()
+        .unwrap_or_else(|_| panic!("{name} must be a positive integer"));
+    Duration::from_millis(ms.get())
 }
 fn idle_limit(raw: &str) -> usize {
     raw.parse()
@@ -98,6 +105,7 @@ async fn send(
     call: Call,
     index: usize,
     one_shot: bool,
+    timeout: Option<Duration>,
 ) -> Result<reqwest::Response, StatusCode> {
     let target = format!("{}{}", app.upstream[index], call.target);
     let u = Url::parse(&target).map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -112,19 +120,21 @@ async fn send(
     } else {
         body
     };
-    app.client
+    let mut request = app
+        .client
         .request(call.method, u)
         .headers(call.headers)
-        .body(body)
-        .send()
-        .await
-        .map_err(|e| {
-            if e.is_timeout() {
-                StatusCode::GATEWAY_TIMEOUT
-            } else {
-                StatusCode::BAD_GATEWAY
-            }
-        })
+        .body(body);
+    if let Some(duration) = timeout {
+        request = request.timeout(duration);
+    }
+    request.send().await.map_err(|e| {
+        if e.is_timeout() {
+            StatusCode::GATEWAY_TIMEOUT
+        } else {
+            StatusCode::BAD_GATEWAY
+        }
+    })
 }
 async fn proxy(State(app): State<Arc<App>>, req: Request) -> Result<Response, StatusCode> {
     let _slot = app
@@ -201,7 +211,7 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Result<Response, St
         tokio::spawn(async move {
             let _slot = slot;
             let start = std::time::Instant::now();
-            let result = send(&app, copy, 1 - index, one_shot).await;
+            let result = send(&app, copy, 1 - index, one_shot, app.shadow_timeout).await;
             app.export
                 .observe(&route, access, 1 - index, true, status(&result), start);
             if let Ok(mut res) = result {
@@ -214,7 +224,7 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Result<Response, St
     if one_shot {
         call.body = Bytes::new();
     }
-    let result = send(&app, upstream, index, one_shot).await;
+    let result = send(&app, upstream, index, one_shot, None).await;
     app.export
         .observe(route, access, index, false, status(&result), start);
     let capture = capture
@@ -298,12 +308,12 @@ async fn main() {
         captures: Arc::new(Semaphore::new(number("MAX_CAPTURES", 16))),
         requests: Semaphore::new(number("MAX_REQUESTS", 64)),
         limit: number("MAX_BODY_BYTES", 1048576),
-        upload_timeout: env::var("UPLOAD_TIMEOUT_MS").ok().map(|value| {
-            let ms = value
-                .parse::<std::num::NonZeroU64>()
-                .expect("UPLOAD_TIMEOUT_MS must be a positive integer");
-            Duration::from_millis(ms.get())
-        }),
+        shadow_timeout: env::var("SHADOW_TIMEOUT_MS")
+            .ok()
+            .map(|value| timeout_ms("SHADOW_TIMEOUT_MS", &value)),
+        upload_timeout: env::var("UPLOAD_TIMEOUT_MS")
+            .ok()
+            .map(|value| timeout_ms("UPLOAD_TIMEOUT_MS", &value)),
     };
     let nodelay = setting("DOWNSTREAM_TCP_NODELAY", "false")
         .parse::<bool>()
@@ -353,4 +363,18 @@ fn upstream_idle_limit_parses_non_negative_counts() {
 #[should_panic(expected = "UPSTREAM_MAX_IDLE_PER_HOST")]
 fn upstream_idle_limit_rejects_negative_values() {
     idle_limit("-1");
+}
+
+#[test]
+fn shadow_timeout_uses_milliseconds() {
+    assert_eq!(
+        timeout_ms("SHADOW_TIMEOUT_MS", "250"),
+        Duration::from_millis(250)
+    );
+}
+
+#[test]
+#[should_panic(expected = "SHADOW_TIMEOUT_MS must be a positive integer")]
+fn shadow_timeout_rejects_zero() {
+    timeout_ms("SHADOW_TIMEOUT_MS", "0");
 }
