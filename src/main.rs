@@ -234,7 +234,12 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Result<Response, St
     clean(res.headers_mut());
     let mut response = res.status().into_response();
     *response.headers_mut() = res.headers().clone();
-    *response.body_mut() = if capture && let Ok(slot) = app.captures.clone().try_acquire_owned() {
+    *response.body_mut() = if capture
+        && res
+            .content_length()
+            .is_none_or(|len| len <= app.limit as u64)
+        && let Ok(slot) = app.captures.clone().try_acquire_owned()
+    {
         telemetry::capture_stream(res, app.clone(), call, index, slot)
     } else {
         Body::from_stream(res.bytes_stream())
