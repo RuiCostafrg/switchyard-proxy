@@ -494,3 +494,184 @@ with os.fdopen(rd, "rb") as reader, os.fdopen(wr, "wb") as writer:
         assert call()[:2] == (200, b"A")
         assert call("/fail")[:2] == (503, b"A")
 print("PASS full and closed stderr, independent stdout and bounded shutdown")
+
+
+class MetricHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        server = self.server
+        with server.lock:
+            server.received.append((self.path, body))
+            hold = server.hold
+            release = server.release
+            delay = server.delay
+            status = server.status
+            server.active += 1
+            server.peak = max(server.peak, server.active)
+        try:
+            if hold:
+                assert release.wait(5)
+            if delay:
+                time.sleep(delay)
+            self.send_response(status)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            with server.lock:
+                server.active -= 1
+                server.completed += 1
+
+    def log_message(self, *args):
+        pass
+
+
+class MetricServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def reset(self, hold=False, delay=0.0, status=200):
+        with self.lock:
+            self.received.clear()
+            self.active = 0
+            self.peak = 0
+            self.completed = 0
+            self.hold = hold
+            self.release = threading.Event()
+            self.delay = delay
+            self.status = status
+            return self.release
+
+
+metric_server = MetricServer(("127.0.0.1", 0), MetricHandler)
+metric_server.lock = threading.Lock()
+metric_server.received = []
+threading.Thread(target=metric_server.serve_forever, daemon=True).start()
+metric_url = f"http://127.0.0.1:{metric_server.server_port}"
+
+
+def diagnostic_bytes(file):
+    return os.pread(file.fileno(), 65536, 0)
+
+
+release = metric_server.reset(hold=True)
+with proxy(
+    {"access": {"percent": 0}},
+    OTEL_EXPORTER_OTLP_ENDPOINT=metric_url,
+    MAX_EXPORTS="2",
+    stderr=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+) as call:
+    try:
+        for i in range(2):
+            assert call(f"/default-ceiling-{i}")[:2] == (200, b"A")
+        eventually(lambda: len(metric_server.received) == 2)
+        with metric_server.lock:
+            assert metric_server.peak == 2
+    finally:
+        release.set()
+    eventually(lambda: metric_server.completed == 2)
+print("PASS OTLP exports default to the global ceiling")
+
+with tempfile.TemporaryFile() as errors:
+    release = metric_server.reset(hold=True)
+    try:
+        with proxy(
+            {"access": {"percent": 0}},
+            OTEL_EXPORTER_OTLP_ENDPOINT=metric_url,
+            MAX_EXPORTS="2",
+            MAX_OTLP_EXPORTS="5",
+            stderr=errors,
+            stdout=subprocess.DEVNULL,
+        ) as call:
+            try:
+                for i in range(3):
+                    assert call(f"/global-ceiling-{i}")[:2] == (200, b"A")
+                eventually(lambda: len(metric_server.received) == 2)
+                eventually(lambda: diagnostic_bytes(errors) == b"export capacity exhausted\n")
+                time.sleep(.1)
+                with metric_server.lock:
+                    assert len(metric_server.received) == 2
+            finally:
+                release.set()
+        eventually(lambda: metric_server.completed == 2)
+    finally:
+        release.set()
+print("PASS OTLP exports still respect the global ceiling")
+
+release = metric_server.reset(hold=True)
+with tempfile.TemporaryFile() as errors, proxy(
+    {"capture": True},
+    CAPTURE_URL=collector + "/records",
+    FLUENT_BIT_URL=collector + "/logs",
+    OTEL_EXPORTER_OTLP_ENDPOINT=metric_url,
+    MAX_EXPORTS="4",
+    MAX_OTLP_EXPORTS="2",
+    stderr=errors,
+) as call:
+    try:
+        for i in range(4):
+            assert call(f"/limited-{i}", "POST", b"x")[:2] == (200, b"Ax")
+        eventually(lambda: len(metric_server.received) == 2)
+        eventually(lambda: len([e for e in events if e[0] == "collector" and e[1] == "/records"]) == 4)
+        eventually(lambda: len([e for e in events if e[0] == "collector" and e[1] == "/logs"]) == 4)
+        with metric_server.lock:
+            assert len(metric_server.received) == 2
+            assert metric_server.peak == 2
+        eventually(lambda: diagnostic_bytes(errors) == b"export capacity exhausted\n" * 2)
+        records = [json.loads(e[3]) for e in events if e[0] == "collector" and e[1] == "/records"]
+        assert sorted(r["target"] for r in records) == [f"/limited-{i}" for i in range(4)]
+        assert all(r["status"] == 200 and r["method"] == "POST" for r in records)
+    finally:
+        release.set()
+    eventually(lambda: metric_server.completed == 2)
+    time.sleep(.05)
+    with metric_server.lock:
+        metric_server.hold = False
+    assert call("/after-release", "POST", b"y")[:2] == (200, b"Ay")
+    eventually(lambda: len(metric_server.received) == 3)
+    eventually(lambda: metric_server.completed == 3)
+print("PASS OTLP sublimit rejects metrics before payload, keeps logs and captures, releases on success")
+
+with tempfile.TemporaryFile() as errors, proxy(
+    {"access": {"percent": 0}},
+    OTEL_EXPORTER_OTLP_ENDPOINT=metric_url,
+    MAX_EXPORTS="2",
+    MAX_OTLP_EXPORTS="1",
+    stderr=errors,
+    stdout=subprocess.DEVNULL,
+) as call:
+    metric_server.reset(status=503)
+    for i in range(3):
+        before = len(metric_server.received)
+        assert call(f"/metric-fail-{i}")[:2] == (200, b"A")
+        eventually(lambda: len(metric_server.received) == before + 1)
+        eventually(lambda: diagnostic_bytes(errors).count(b"export failed\n") == i + 1)
+        time.sleep(.05)
+    assert diagnostic_bytes(errors) == b"export failed\n" * 3
+print("PASS OTLP sublimit permits released after failed deliveries")
+
+with tempfile.TemporaryFile() as errors, proxy(
+    {"access": {"percent": 0}},
+    OTEL_EXPORTER_OTLP_ENDPOINT=metric_url,
+    MAX_EXPORTS="2",
+    MAX_OTLP_EXPORTS="1",
+    stderr=errors,
+    stdout=subprocess.DEVNULL,
+) as call:
+    metric_server.reset(delay=3.5)
+    assert call("/metric-timeout")[:2] == (200, b"A")
+    eventually(lambda: len(metric_server.received) == 1)
+    deadline = time.monotonic() + 5
+    while diagnostic_bytes(errors) != b"export failed\n":
+        assert time.monotonic() < deadline, diagnostic_bytes(errors)
+        time.sleep(.02)
+    metric_server.reset()
+    assert call("/metric-after-timeout")[:2] == (200, b"A")
+    eventually(lambda: len(metric_server.received) == 1)
+print("PASS OTLP sublimit permit released after timeout")
+metric_server.shutdown()
+metric_server.server_close()
