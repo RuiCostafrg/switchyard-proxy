@@ -675,3 +675,130 @@ with tempfile.TemporaryFile() as errors, proxy(
 print("PASS OTLP sublimit permit released after timeout")
 metric_server.shutdown()
 metric_server.server_close()
+
+
+class ReuseHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def setup(self):
+        super().setup()
+        with self.server.lock:
+            self.server.open_connections += 1
+            self.server.accepted += 1
+
+    def finish(self):
+        try:
+            super().finish()
+        finally:
+            with self.server.lock:
+                self.server.open_connections -= 1
+
+    def do_GET(self):
+        server = self.server
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        with server.lock:
+            server.requests += 1
+            server.active += 1
+            server.peak = max(server.peak, server.active)
+            barrier = server.barrier
+        try:
+            if barrier is not None:
+                barrier.wait(timeout=5)
+            data = self.path.encode() + b":" + body
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except threading.BrokenBarrierError:
+            self.send_response(500)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            with server.lock:
+                server.active -= 1
+
+    def log_message(self, *args):
+        pass
+
+
+class ReuseServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    request_queue_size = 64
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.lock = threading.Lock()
+        self.open_connections = 0
+        self.accepted = 0
+        self.requests = 0
+        self.active = 0
+        self.peak = 0
+        self.barrier = None
+
+
+reuse_server = ReuseServer(("127.0.0.1", 0), ReuseHandler)
+threading.Thread(target=reuse_server.serve_forever, daemon=True).start()
+reuse_url = f"http://127.0.0.1:{reuse_server.server_port}"
+
+
+def reuse_wait(check):
+    for _ in range(300):
+        with reuse_server.lock:
+            if check():
+                return
+        time.sleep(.01)
+    with reuse_server.lock:
+        raise AssertionError((reuse_server.open_connections, reuse_server.active))
+
+
+def reuse_burst(call, n, prefix):
+    with reuse_server.lock:
+        accepted_before = reuse_server.accepted
+        reuse_server.barrier = threading.Barrier(n)
+        reuse_server.requests = 0
+        reuse_server.active = 0
+        reuse_server.peak = 0
+    with ThreadPoolExecutor(max_workers=n) as pool:
+        responses = list(pool.map(lambda i: call(f"/{prefix}-{i}"), range(n)))
+    for i, (status, body, headers) in enumerate(responses):
+        assert status == 200
+        assert body == f"/{prefix}-{i}:".encode()
+    reuse_wait(lambda: reuse_server.active == 0)
+    with reuse_server.lock:
+        reuse_server.barrier = None
+        assert reuse_server.requests == n
+        assert reuse_server.peak == n
+        delta = reuse_server.accepted - accepted_before
+    return delta
+
+
+with proxy(SERVICE_A=reuse_url, SERVICE_B=reuse_url) as call:
+    assert call("/warm")[:2] == (200, b"/warm:")
+    reuse_wait(lambda: reuse_server.open_connections == 1)
+    time.sleep(.1)
+    reuse_burst(call, 8, "unset-b1")
+    reuse_wait(lambda: reuse_server.open_connections == 8)
+    time.sleep(.1)
+    assert reuse_burst(call, 8, "unset-b2") == 0
+    reuse_wait(lambda: reuse_server.open_connections == 8)
+print("PASS unset upstream pool retains burst connections and reuses all of them")
+
+with proxy(
+    SERVICE_A=reuse_url,
+    SERVICE_B=reuse_url,
+    UPSTREAM_MAX_IDLE_PER_HOST="2",
+) as call:
+    assert call("/warm")[:2] == (200, b"/warm:")
+    reuse_wait(lambda: reuse_server.open_connections == 1)
+    time.sleep(.1)
+    reuse_burst(call, 8, "cap-b1")
+    reuse_wait(lambda: reuse_server.open_connections == 2)
+    time.sleep(.1)
+    assert reuse_burst(call, 8, "cap-b2") == 6
+    reuse_wait(lambda: reuse_server.open_connections == 2)
+print("PASS upstream idle cap bounds idle sockets without limiting concurrent requests")
+reuse_server.shutdown()
+reuse_server.server_close()

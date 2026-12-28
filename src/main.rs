@@ -40,6 +40,10 @@ fn number(name: &str, fallback: usize) -> usize {
     assert!(n > 0, "{name} must be positive");
     n
 }
+fn idle_limit(raw: &str) -> usize {
+    raw.parse()
+        .expect("UPSTREAM_MAX_IDLE_PER_HOST must be a non-negative integer")
+}
 fn url(name: &str) -> Url {
     let u = Url::parse(&env::var(name).unwrap_or_default())
         .unwrap_or_else(|_| panic!("invalid {name}"));
@@ -267,6 +271,13 @@ async fn main() {
         .expect("invalid ASYNC_STDOUT")
         .then(telemetry::writers)
         .unzip();
+    let mut client = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_millis(number("TIMEOUT_MS", 10000) as u64));
+    if let Ok(raw) = env::var("UPSTREAM_MAX_IDLE_PER_HOST") {
+        client = client.pool_max_idle_per_host(idle_limit(&raw));
+    }
     let app = App {
         export: telemetry::Export::new(writers),
         routes: Routes::parse(&setting("DEFAULT_POLICY", "{}"), &setting("ROUTES", "[]"))
@@ -277,12 +288,7 @@ async fn main() {
         release_upload_buffers: setting("RELEASE_UPLOAD_BUFFERS", "false")
             .parse()
             .expect("invalid RELEASE_UPLOAD_BUFFERS"),
-        client: Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_millis(number("TIMEOUT_MS", 10000) as u64))
-            .build()
-            .unwrap(),
+        client: client.build().unwrap(),
         shadows: Arc::new(Semaphore::new(number("MAX_SHADOWS", 16))),
         captures: Arc::new(Semaphore::new(number("MAX_CAPTURES", 16))),
         requests: Semaphore::new(number("MAX_REQUESTS", 64)),
@@ -329,4 +335,17 @@ async fn downstream_nodelay_applies_to_each_accepted_socket() {
             assert_eq!(stream.nodelay().unwrap(), enabled);
         }
     }
+}
+
+#[test]
+fn upstream_idle_limit_parses_non_negative_counts() {
+    assert_eq!(idle_limit("0"), 0);
+    assert_eq!(idle_limit("4"), 4);
+    assert_eq!(idle_limit("128"), 128);
+}
+
+#[test]
+#[should_panic(expected = "UPSTREAM_MAX_IDLE_PER_HOST")]
+fn upstream_idle_limit_rejects_negative_values() {
+    idle_limit("-1");
 }
