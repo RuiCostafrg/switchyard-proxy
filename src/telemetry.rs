@@ -164,6 +164,18 @@ impl Export {
         }
     }
 
+    // Create before serving, when all permits are free. Retain only the
+    // semaphore so the drain cannot keep App or the log writers alive.
+    pub fn shutdown_drain(&self) -> impl Future<Output = ()> + use<> {
+        let slots = self.slots.clone();
+        let limit = u32::try_from(slots.available_permits())
+            .expect("MAX_EXPORTS must fit in u32 for shutdown drain");
+        async move {
+            // Tokio queues this acquisition ahead of new try_acquire calls.
+            let _ = slots.acquire_many(limit).await;
+        }
+    }
+
     fn post(&self, target: &Option<Url>, build: impl FnOnce() -> Value) {
         self.post_payload(target, false, || Payload::Ready(build()));
     }
