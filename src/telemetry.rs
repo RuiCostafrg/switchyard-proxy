@@ -361,13 +361,12 @@ fn content_type(headers: &HeaderMap) -> Option<&str> {
 }
 
 pub fn capture_stream(
-    res: reqwest::Response,
+    mut res: reqwest::Response,
     app: Arc<App>,
     mut call: Call,
     index: usize,
     slot: tokio::sync::OwnedSemaphorePermit,
 ) -> Body {
-    let headers = res.headers().clone();
     let status = res.status();
     let fields = &app.export.capture_fields;
     if !app.export.captures_request_body() {
@@ -377,43 +376,43 @@ pub fn capture_stream(
     // Hyper can stop polling as soon as the declared byte count is sent.
     // Use the decoded body size hint (zero for HEAD), not the raw header.
     let length = res.content_length();
+    // The downstream response already owns its headers. Keep this map only
+    // while the recording is eligible, so overflow releases it with the buffer.
+    let headers = std::mem::take(res.headers_mut());
     if length == Some(0) {
         app.export.record(call, index, status, headers, Vec::new());
         return Body::empty();
     }
     // All recordings must fit the limit, even when the response bytes are omitted.
     // Overflow drops the permit with the buffer while forwarding continues.
-    let state = (res, Some((app.limit, Vec::new(), call, slot)), app);
+    let state = (res, Some((app.limit, Vec::new(), call, headers, slot)), app);
     Body::from_stream(futures_util::stream::unfold(
         state,
-        move |(mut res, mut data, app)| {
-            let headers = headers.clone();
-            async move {
-                match res.chunk().await {
-                    Ok(Some(chunk)) => {
-                        if let Some((mut remaining, mut buf, call, slot)) = data.take()
-                            && chunk.len() <= remaining
-                        {
-                            remaining -= chunk.len();
-                            if keep_response {
-                                buf.extend_from_slice(&chunk);
-                            }
-                            if length == Some((app.limit - remaining) as u64) {
-                                app.export.record(call, index, status, headers, buf);
-                            } else {
-                                data = Some((remaining, buf, call, slot));
-                            }
+        move |(mut res, mut data, app)| async move {
+            match res.chunk().await {
+                Ok(Some(chunk)) => {
+                    if let Some((mut remaining, mut buf, call, headers, slot)) = data.take()
+                        && chunk.len() <= remaining
+                    {
+                        remaining -= chunk.len();
+                        if keep_response {
+                            buf.extend_from_slice(&chunk);
                         }
-                        Some((Ok(chunk), (res, data, app)))
-                    }
-                    Ok(None) => {
-                        if let Some((_, buf, call, _slot)) = data {
+                        if length == Some((app.limit - remaining) as u64) {
                             app.export.record(call, index, status, headers, buf);
+                        } else {
+                            data = Some((remaining, buf, call, headers, slot));
                         }
-                        None
                     }
-                    Err(e) => Some((Err(e), (res, None, app))),
+                    Some((Ok(chunk), (res, data, app)))
                 }
+                Ok(None) => {
+                    if let Some((_, buf, call, headers, _slot)) = data {
+                        app.export.record(call, index, status, headers, buf);
+                    }
+                    None
+                }
+                Err(e) => Some((Err(e), (res, None, app))),
             }
         },
     ))

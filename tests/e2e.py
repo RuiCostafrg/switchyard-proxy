@@ -47,6 +47,8 @@ class Dummy(BaseHTTPRequestHandler):
         self.send_header("X-Remove", "bad")
         self.send_header("Set-Cookie", "a=1")
         self.send_header("Set-Cookie", "b=2")
+        if self.path in ("/chunked-stream", "/fixed", "/empty"):
+            self.send_header("Content-Type", "application/octet-stream")
         if self.path == "/chunked-stream":
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
@@ -434,11 +436,27 @@ for path in ("/fixed-stream", "/chunked-stream"):
         assert recordings() == [{"path":"/eligible"}]
 print("PASS oversized streams free capture capacity before EOF")
 
+with proxy({"capture":True}, CAPTURE_URL=collector+"/records", MAX_BODY_BYTES="3") as call:
+    cross_limit = threading.Event()
+    finish_stream = threading.Event()
+    cross_limit.set()
+    finish_stream.set()
+    status, body, headers = call("/chunked-stream")
+    assert (status, body) == (200, b"ABC")
+    assert headers.get_all("Set-Cookie") == ["a=1", "b=2"]
+    assert headers["Content-Type"] == "application/octet-stream"
+    eventually(lambda: len(recordings()) == 1)
+    record, = recordings()
+    assert record["response_type"] == headers["Content-Type"]
+    assert record["response_base64"] == "QUJD"
+print("PASS chunked capture preserves headers and records at the exact limit")
+
 with proxy({"capture":True}, CAPTURE_URL=collector+"/records") as call:
     assert call("/fixed", "POST", b"\x00")[1] == b"A\x00"
     assert call("/empty")[1] == b""
     assert call("/fixed", "HEAD")[1] == b""
     eventually(lambda: len(recordings()) >= 3)
+    assert all(r["response_type"] == "application/octet-stream" for r in recordings())
     assert sorted((r["method"], r["target"], r["response_base64"]) for r in recordings()) == [
         ("GET", "/empty", ""), ("HEAD", "/fixed", ""), ("POST", "/fixed", "QQA=")
     ]
