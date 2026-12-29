@@ -47,6 +47,8 @@ class Dummy(BaseHTTPRequestHandler):
         self.send_header("X-Remove", "bad")
         self.send_header("Set-Cookie", "a=1")
         self.send_header("Set-Cookie", "b=2")
+        if self.path in ("/chunked-stream", "/fixed", "/empty"):
+            self.send_header("Content-Type", "application/octet-stream")
         if self.path == "/chunked-stream":
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
@@ -434,11 +436,27 @@ for path in ("/fixed-stream", "/chunked-stream"):
         assert recordings() == [{"path":"/eligible"}]
 print("PASS oversized streams free capture capacity before EOF")
 
+with proxy({"capture":True}, CAPTURE_URL=collector+"/records", MAX_BODY_BYTES="3") as call:
+    cross_limit = threading.Event()
+    finish_stream = threading.Event()
+    cross_limit.set()
+    finish_stream.set()
+    status, body, headers = call("/chunked-stream")
+    assert (status, body) == (200, b"ABC")
+    assert headers.get_all("Set-Cookie") == ["a=1", "b=2"]
+    assert headers["Content-Type"] == "application/octet-stream"
+    eventually(lambda: len(recordings()) == 1)
+    record, = recordings()
+    assert record["response_type"] == headers["Content-Type"]
+    assert record["response_base64"] == "QUJD"
+print("PASS chunked capture preserves headers and records at the exact limit")
+
 with proxy({"capture":True}, CAPTURE_URL=collector+"/records") as call:
     assert call("/fixed", "POST", b"\x00")[1] == b"A\x00"
     assert call("/empty")[1] == b""
     assert call("/fixed", "HEAD")[1] == b""
     eventually(lambda: len(recordings()) >= 3)
+    assert all(r["response_type"] == "application/octet-stream" for r in recordings())
     assert sorted((r["method"], r["target"], r["response_base64"]) for r in recordings()) == [
         ("GET", "/empty", ""), ("HEAD", "/fixed", ""), ("POST", "/fixed", "QQA=")
     ]
@@ -502,7 +520,13 @@ class AckCollector(BaseHTTPRequestHandler):
     def do_POST(self):
         event = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         acknowledgements.append((self.client_address, event["status"]))
-        self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n")
+        chunked = self.path == "/chunked"
+        self.send_response(200)
+        if chunked:
+            self.send_header("Transfer-Encoding", "Chunked")
+        else:
+            self.send_header("Content-Length", "2")
+        self.end_headers()
         if len(acknowledgements) == 2:
             # Leave this body unfinished while another delivery needs the slot.
             stalled.set()
@@ -512,29 +536,74 @@ class AckCollector(BaseHTTPRequestHandler):
             self.close_connection = True
             return
         time.sleep(.005)
-        self.wfile.write(b"{}")
+        self.wfile.write(b"1\r\n{\r\n1\r\n}\r\n0\r\n\r\n" if chunked else b"{}")
         sent.set()
 
 
-acknowledgements = []
-sent, stalled, closed = (threading.Event() for _ in range(3))
-with ThreadingHTTPServer(("127.0.0.1", 0), AckCollector) as server:
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    url = f"http://127.0.0.1:{server.server_port}/logs"
-    with proxy(FLUENT_BIT_URL=url, MAX_EXPORTS="1") as call:
-        assert call()[:2] == (200, b"A")
-        assert sent.wait(2)
-        time.sleep(.03)  # Let the client return the connection to its pool.
-        assert call("/fail")[:2] == (503, b"A")
-        assert stalled.wait(2)
-        assert acknowledgements[0][0] == acknowledgements[1][0]
-        time.sleep(.01)  # Allow the exporter to receive the headers.
-        sent.clear()
-        assert call()[:2] == (200, b"A")
-        assert sent.wait(2) and closed.wait(2)
-        assert [status for _, status in acknowledgements] == [200, 503, 200]
-    server.shutdown()
+for framing in ("length", "chunked"):
+    acknowledgements = []
+    sent, stalled, closed = (threading.Event() for _ in range(3))
+    with ThreadingHTTPServer(("127.0.0.1", 0), AckCollector) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{server.server_port}/{framing}"
+        with proxy(FLUENT_BIT_URL=url, MAX_EXPORTS="1") as call:
+            assert call()[:2] == (200, b"A")
+            assert sent.wait(2)
+            time.sleep(.03)  # Let the client return the connection to its pool.
+            assert call("/fail")[:2] == (503, b"A")
+            assert stalled.wait(2)
+            assert acknowledgements[0][0] == acknowledgements[1][0]
+            time.sleep(.01)  # Allow the exporter to receive the headers.
+            sent.clear()
+            assert call()[:2] == (200, b"A")
+            assert sent.wait(2) and closed.wait(2)
+            assert [status for _, status in acknowledgements] == [200, 503, 200]
+        server.shutdown()
 print("PASS exporter reuses delayed acknowledgements and yields stalled reads")
+
+# An unfinished reply must be abandoned even without a competing delivery.
+class UnfinishedAck(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def do_POST(self):
+        item = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        received.append(item["status"])
+        self.connection.settimeout(2)
+        self.wfile.write(b"HTTP/1.1 200 OK\r\n" + replies[self.path])
+        self.close_connection = True
+        try:
+            assert self.rfile.read(1) == b""
+        except ConnectionResetError:
+            pass
+        abandoned.set()
+
+    def log_message(self, *args):
+        pass
+
+
+chunk_header = b"Transfer-Encoding: chunked\r\n\r\n"
+replies = {
+    "/close": b"\r\n",
+    "/large": b"Content-Length: 4097\r\n\r\n",
+    "/stalled": chunk_header + b"1\r\nx\r\n",
+    "/invalid": chunk_header + b"z\r\n",
+    "/huge": chunk_header + b"10000000\r\n" + b"x" * 8192,
+    "/limit": chunk_header + (b"800\r\n" + b"x" * 2048 + b"\r\n") * 2,
+}
+with ThreadingHTTPServer(("127.0.0.1", 0), UnfinishedAck) as server:
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    for path in replies:
+        abandoned = threading.Event()
+        received = []
+        url = f"http://127.0.0.1:{server.server_port}{path}"
+        with tempfile.TemporaryFile() as err, proxy(FLUENT_BIT_URL=url, MAX_EXPORTS="1", stderr=err) as call:
+            assert call()[:2] == (200, b"A")
+            assert abandoned.wait(1), path
+            assert received == [200]
+            err.seek(0)
+            assert err.read() == b""
+    server.shutdown()
+print("PASS exporter abandons unfinished collector replies")
 
 # On one worker, the log takes the only slot before the metric tries to post.
 exports = dict(TOKIO_WORKER_THREADS="1", MAX_EXPORTS="1",
