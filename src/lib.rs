@@ -50,6 +50,7 @@ pub struct Routes {
     default: Policy,
     rules: Vec<Rule>,
     linear_len: usize,
+    linear_gaps: Vec<std::ops::Range<usize>>,
 }
 
 impl Routes {
@@ -66,48 +67,96 @@ impl Routes {
         {
             return Err("invalid path or percentage".into());
         }
-        // Keep small tables and early hits on the linear path. Prefixes in
-        // the tail require the original order across different paths.
+        // Keep early hits linear. Never reorder across a prefix, and only
+        // index long runs in mixed tables to avoid many small searches.
         const LINEAR: usize = 16;
+        const MIN_RUN: usize = 64;
         let mut linear_len = rules.len();
-        if let Some(tail) = rules.get_mut(LINEAR..)
-            && !tail.iter().any(|r| r.prefix)
+        let mut linear_gaps = Vec::new();
+        let mut previous_end = None;
+        let mut start = LINEAR;
+        let total = rules.len();
+        for run in rules
+            .get_mut(LINEAR..)
+            .unwrap_or_default()
+            .split_mut(|r| r.prefix)
         {
-            // Stable ordering preserves precedence across methods and duplicates.
-            tail.sort_by(|a, b| a.path.cmp(&b.path));
-            linear_len = LINEAR;
+            let end = start + run.len();
+            if run.len() >= MIN_RUN || (start == LINEAR && end == total) {
+                // Stable sorting preserves method and duplicate precedence.
+                run.sort_by(|a, b| a.path.cmp(&b.path));
+                if let Some(prev) = previous_end {
+                    linear_gaps.push(prev..start);
+                } else {
+                    linear_len = start;
+                }
+                previous_end = Some(end);
+            }
+            start = end + 1;
+        }
+        if let Some(end) = previous_end
+            && end < total
+        {
+            linear_gaps.push(end..total);
         }
         Ok(Self {
             default,
             rules,
             linear_len,
+            linear_gaps,
         })
     }
 
     pub fn select(&self, method: &str, path: &str) -> (&str, &Policy) {
         let (head, tail) = self.rules.split_at(self.linear_len);
-        for rule in head {
-            if rule.method.as_deref().is_none_or(|m| m == method)
-                && (path == rule.path
-                    || (rule.prefix
-                        && path
-                            .strip_prefix(&rule.path)
-                            .is_some_and(|s| s.starts_with('/'))))
+        if let Some(rule) = linear_match(head, method, path) {
+            return (&rule.path, &rule.policy);
+        }
+        if self.linear_gaps.is_empty() {
+            return exact_match(tail, method, path)
+                .map_or(("default", &self.default), |r| (&r.path, &r.policy));
+        }
+        self.select_mixed(method, path)
+    }
+
+    #[inline(never)]
+    fn select_mixed(&self, method: &str, path: &str) -> (&str, &Policy) {
+        let mut next = self.linear_len;
+        for gap in &self.linear_gaps {
+            if let Some(rule) = exact_match(&self.rules[next..gap.start], method, path)
+                .or_else(|| linear_match(&self.rules[gap.clone()], method, path))
             {
                 return (&rule.path, &rule.policy);
             }
+            next = gap.end;
         }
-        let start = tail.partition_point(|r| r.path.as_str() < path);
-        for rule in &tail[start..] {
-            if rule.path != path {
-                break;
-            }
-            if rule.method.as_deref().is_none_or(|m| m == method) {
-                return (&rule.path, &rule.policy);
-            }
-        }
-        ("default", &self.default)
+        exact_match(&self.rules[next..], method, path)
+            .map_or(("default", &self.default), |r| (&r.path, &r.policy))
     }
+}
+
+fn exact_match<'a>(tail: &'a [Rule], method: &str, path: &str) -> Option<&'a Rule> {
+    let start = tail.partition_point(|r| r.path.as_str() < path);
+    for rule in &tail[start..] {
+        if rule.path != path {
+            break;
+        }
+        if rule.method.as_deref().is_none_or(|m| m == method) {
+            return Some(rule);
+        }
+    }
+    None
+}
+
+fn linear_match<'a>(head: &'a [Rule], method: &str, path: &str) -> Option<&'a Rule> {
+    head.iter().find(|rule| {
+        rule.method.as_deref().is_none_or(|m| m == method)
+            && (path == rule.path
+                || (rule.prefix
+                    && path
+                        .strip_prefix(&rule.path)
+                        .is_some_and(|s| s.starts_with('/'))))
+    })
 }
 
 impl Policy {
@@ -165,8 +214,26 @@ mod tests {
         rules.push(json!({"path":"/x","method":"GET","policy":{"b_percent":44}}));
         rules.push(json!({"path":"/z","method":"GET","policy":{"b_percent":45}}));
 
+        // Long exact runs on both sides of a method-specific prefix.
+        // Include overlaps that must be resolved on different sides of it.
+        rules.extend(
+            (0..64)
+                .rev()
+                .map(|i| json!({"path":format!("/a/{i}"),"policy":{}})),
+        );
+        let boundary = rules.len();
+        rules.push(json!({"path":"/a","method":"GET","policy":{"b_percent":46}}));
+        rules.push(json!({"path":"/a/sub","policy":{"b_percent":47}}));
+        rules.extend(
+            (0..64)
+                .rev()
+                .map(|i| json!({"path":format!("/b/{i}"),"policy":{}})),
+        );
+        rules.push(json!({"path":"/x","policy":{"b_percent":48}}));
+
         for prefix in [false, true] {
             rules[20]["prefix"] = json!(prefix);
+            rules[boundary]["prefix"] = json!(prefix);
             let input = serde_json::to_string(&rules).unwrap();
             let ordered: Vec<Rule> = serde_json::from_str(&input).unwrap();
             let routes = Routes::parse(r#"{"b_percent":99}"#, &input).unwrap();
@@ -188,6 +255,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn mixed_index_boundaries() {
+        use serde_json::json;
+        let mut rules: Vec<_> = (0..146)
+            .map(|i| json!({"path":format!("/item/{i}"), "policy":{}}))
+            .collect();
+        for i in [79, 144, 145] {
+            rules[i]["prefix"] = json!(true);
+        }
+        let parse =
+            |rules: &[_]| Routes::parse("{}", &serde_json::to_string(rules).unwrap()).unwrap();
+        // 63 exact rules stay linear, 64 get indexed. Adjacent prefixes
+        // after the index must still match their descendants.
+        let routes = parse(&rules);
+        assert_eq!(routes.linear_len, 80);
+        assert_eq!(routes.linear_gaps.len(), 1);
+        assert_eq!(routes.linear_gaps[0], 144..146);
+        assert_eq!(routes.select("GET", "/item/145/sub").0, "/item/145");
+        assert!(parse(&rules[..144]).linear_gaps.is_empty());
+        assert_eq!(parse(&rules[..79]).linear_len, 16);
+        assert_eq!(parse(&rules[..81]).linear_len, 81);
     }
 
     #[test]
