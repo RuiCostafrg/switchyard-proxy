@@ -9,16 +9,16 @@ concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 jobs:
-  linux:
+  test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02
         with:
-          tool: cargo-audit,cargo-llvm-cov,cargo-mutants
+          tool: cargo-audit,cargo-llvm-cov
       - name: Validate GitHub workflows
         run: |
           cd "$RUNNER_TEMP"
@@ -35,8 +35,38 @@ jobs:
       - run: rustup toolchain install 1.95 --profile minimal
       - run: cargo +1.95 test --locked
       - run: cargo llvm-cov --locked --lib --fail-under-lines 95
-      - run: cargo mutants --file src/lib.rs --timeout 60 -- --lib
       - run: cargo +stable build --locked && python3 tests/e2e.py
       - run: cargo +1.95 build --locked && python3 tests/e2e.py
+  mutants:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02
+        with:
+          tool: cargo-mutants
+      - run: cargo mutants --file src/lib.rs --timeout 60 -- --lib
+  container:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
       - run: docker build -t switchyard:ci .
       - run: bash tests/container.sh
+  # The required check. It passes only when every job above passed.
+  linux:
+    needs: [test, mutants, container]
+    # A skipped check would count as passed.
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require every job to succeed
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: jq -e 'length == 3 and all(. == "success")' <<< "$RESULTS"
