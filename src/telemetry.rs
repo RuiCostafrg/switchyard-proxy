@@ -236,16 +236,36 @@ impl Export {
                 diagnostic(stderr.as_ref(), "export failed\n");
                 return;
             }
-            // Only drain small, known-length acknowledgements. Register before
-            // releasing admission so a replacement POST cannot miss this read.
-            if matches!(response.content_length(), Some(1..=4096)) {
+            const ACK_LIMIT: u64 = 4096;
+            let reusable = match response.content_length() {
+                Some(length) => (1..=ACK_LIMIT).contains(&length),
+                None => {
+                    response.version() == reqwest::Version::HTTP_11
+                        && response
+                            .headers()
+                            .get(reqwest::header::TRANSFER_ENCODING)
+                            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"chunked"))
+                }
+            };
+            if reusable {
+                // Register before releasing admission so a replacement POST
+                // cannot miss this read. Share one deadline across all chunks.
                 let cancelled = stop_reading.notified();
+                let deadline = tokio::time::sleep(Duration::from_millis(50));
+                tokio::pin!(cancelled, deadline);
                 drop(slot);
                 drop(metrics_slot);
-                tokio::select! {
-                    _ = cancelled => {}
-                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
-                    _ = async { while let Ok(Some(_)) = response.chunk().await {} } => {}
+                let mut remaining = ACK_LIMIT;
+                while remaining > 0 {
+                    tokio::select! {
+                        biased;
+                        _ = &mut cancelled => break,
+                        _ = &mut deadline => break,
+                        chunk = response.chunk() => match chunk {
+                            Ok(Some(bytes)) => remaining = remaining.saturating_sub(bytes.len() as u64),
+                            _ => break,
+                        }
+                    }
                 }
             }
         });

@@ -65,6 +65,8 @@ For fixture recording, configure CAPTURE_URL to a trusted external HTTP JSON rec
 
 MAX_CAPTURES (16) limits concurrent recording streams. MAX_EXPORTS (32) limits concurrent HTTP deliveries with a three-second timeout. Delivery is best effort. Saturation, shutdown, disconnection, oversized responses or receiver errors can lose records. Capacity-plan memory for buffered requests, shadow copies, recordings and encoded exports. Monitor receiver health and stderr.
 
+After successful collector headers, the exporter releases delivery slots and may read a small acknowledgement to reuse the connection. It skips known bodies over 4096 bytes and close-delimited replies. For HTTP/1.1 chunked replies, it stops requesting data once received chunks total at least 4096 bytes. A single chunk can cross that threshold. Reading takes up to 50 ms, counts against the connection limit and yields to new deliveries. Large or slow replies can cost extra reads without enabling reuse.
+
 Set `EXPORT_DRAIN_MS` to a positive integer (for example, `500`) to give HTTP exports already admitted at the end of graceful HTTP shutdown a shared deadline in milliseconds. By default there is no extra wait. The proxy waits for capture, Fluent Bit and OTLP delivery through response headers or failure, returning early when all export slots are free. It does not join detached shadows, retry failures or guarantee delivery. Late shadow exports can be dropped. With this option, MAX_EXPORTS must fit in a 32-bit unsigned integer.
 
 Allow for this extra time in your termination grace period, plus the separate one-second async writer budget if enabled. The deadline bounds the export wait only. It cannot interrupt synchronous logging or encoding already running on a blocking thread.
