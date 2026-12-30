@@ -698,6 +698,24 @@ def diagnostic_bytes(file):
     return os.pread(file.fileno(), 65536, 0)
 
 
+def check_recovery(call, errors, prior):
+    # The server finishing a response does not imply the proxy read it.
+    # Retry only after an explicit rejection, never with a probe outstanding.
+    eventually(lambda: metric_server.completed == prior)
+    deadline = time.monotonic() + 2
+    attempts = 0
+    while time.monotonic() < deadline:
+        attempts += 1
+        before = diagnostic_bytes(errors)
+        assert call("/recovered", "POST", b"y")[:2] == (200, b"Ay")
+        eventually(lambda: metric_server.completed == prior + 1 or diagnostic_bytes(errors) != before)
+        if metric_server.completed == prior + 1:
+            return attempts
+        assert diagnostic_bytes(errors) == before + b"export capacity exhausted\n"
+        time.sleep(.01)
+    raise AssertionError("export permit did not recover")
+
+
 # Terminate while the collector still owes a response. A late failure must
 # reach the async writer, and a stuck collector must respect the drain budget.
 for mode in ("false", "true"):
@@ -712,7 +730,7 @@ for mode in ("false", "true"):
 
 release = metric_server.reset(hold=True)
 try:
-    with proxy(FLUENT_BIT_URL=metric_url, EXPORT_DRAIN_MS="150") as call:
+    with proxy(FLUENT_BIT_URL=metric_url, MAX_LOG_EXPORTS="1", EXPORT_DRAIN_MS="150") as call:
         assert call()[:2] == (200, b"A")
         eventually(lambda: metric_server.active == 1)
         start = time.monotonic()
@@ -721,6 +739,59 @@ finally:
     release.set()
 eventually(lambda: metric_server.completed == 1)
 print("PASS shutdown waits for capture diagnostics and bounds stalled HTTP exports")
+
+# Hold only Fluent Bit. Each accepted HTTP log must leave both other sinks
+# and the independent stdout writer usable, even with both sublimits set.
+release = metric_server.reset(hold=True)
+with tempfile.TemporaryFile() as logs, tempfile.TemporaryFile() as errors:
+    with proxy(
+        {"capture": True}, FLUENT_BIT_URL=metric_url + "/logs",
+        OTEL_EXPORTER_OTLP_ENDPOINT=collector, CAPTURE_URL=collector + "/records",
+        MAX_LOG_EXPORTS="1", MAX_OTLP_EXPORTS="8",
+        ASYNC_STDOUT="true", stdout=logs, stderr=errors,
+    ) as call:
+        try:
+            for i in range(3):
+                assert call(f"/log-{i}", "POST", b"x")[:2] == (200, b"Ax")
+                eventually(lambda: len(metric_server.received) == 1)
+                for path in ("/records", "/v1/metrics"):
+                    eventually(lambda: sum(e[:2] == ("collector", path) for e in events) == i + 1)
+            eventually(lambda: diagnostic_bytes(errors) == b"export capacity exhausted\n" * 2)
+            assert metric_server.peak == 1
+            assert json.loads(metric_server.received[0][1])["status"] == 200
+        finally:
+            release.set()
+        probes = check_recovery(call, errors, 1)
+    logs.seek(0)
+    assert [json.loads(line)["status"] for line in logs] == [200] * (3 + probes)
+print("PASS Fluent Bit sublimit preserves stdout, metrics and captures and releases on success")
+
+with socket.socket() as offline, tempfile.TemporaryFile() as errors:
+    offline.bind(("127.0.0.1", 0))
+    with proxy(FLUENT_BIT_URL=f"http://127.0.0.1:{offline.getsockname()[1]}",
+               MAX_LOG_EXPORTS="1", stderr=errors) as call:
+        for i in range(2):
+            assert call("/offline")[:2] == (200, b"A")
+            eventually(lambda: diagnostic_bytes(errors) == b"export failed\n" * (i + 1))
+print("PASS disconnected Fluent Bit releases log permits")
+
+with tempfile.TemporaryFile() as errors, proxy(
+    FLUENT_BIT_URL=metric_url, MAX_LOG_EXPORTS="1", stderr=errors,
+) as call:
+    release = metric_server.reset(hold=True)
+    try:
+        assert call("/log-timeout")[:2] == (200, b"A")
+        eventually(lambda: metric_server.active == 1)
+        deadline = time.monotonic() + 5
+        while diagnostic_bytes(errors) != b"export failed\n":
+            assert time.monotonic() < deadline, diagnostic_bytes(errors)
+            time.sleep(.02)
+        assert call("/log-retry")[:2] == (200, b"A")
+        eventually(lambda: len(metric_server.received) == 2)
+    finally:
+        release.set()
+    eventually(lambda: metric_server.completed == 2)
+print("PASS Fluent Bit sublimit releases on timeout")
 
 release = metric_server.reset(hold=True)
 with proxy(
@@ -773,7 +844,8 @@ with tempfile.TemporaryFile() as errors, proxy(
     CAPTURE_URL=collector + "/records",
     FLUENT_BIT_URL=collector + "/logs",
     OTEL_EXPORTER_OTLP_ENDPOINT=metric_url,
-    MAX_EXPORTS="4",
+    # Allow all four requests' exports to overlap. The global ceiling
+    # is tested separately above, only OTLP should reject here.
     MAX_OTLP_EXPORTS="2",
     stderr=errors,
 ) as call:
@@ -792,13 +864,7 @@ with tempfile.TemporaryFile() as errors, proxy(
         assert all(r["status"] == 200 and r["method"] == "POST" for r in records)
     finally:
         release.set()
-    eventually(lambda: metric_server.completed == 2)
-    time.sleep(.05)
-    with metric_server.lock:
-        metric_server.hold = False
-    assert call("/after-release", "POST", b"y")[:2] == (200, b"Ay")
-    eventually(lambda: len(metric_server.received) == 3)
-    eventually(lambda: metric_server.completed == 3)
+    check_recovery(call, errors, 2)
 print("PASS OTLP sublimit rejects metrics before payload, keeps logs and captures, releases on success")
 
 with tempfile.TemporaryFile() as errors, proxy(
