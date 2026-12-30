@@ -766,6 +766,38 @@ with tempfile.TemporaryFile() as logs, tempfile.TemporaryFile() as errors:
     assert [json.loads(line)["status"] for line in logs] == [200] * (3 + probes)
 print("PASS Fluent Bit sublimit preserves stdout, metrics and captures and releases on success")
 
+# Hold an offloaded fixture while logs and metrics continue to flow.
+release = metric_server.reset(hold=True)
+with tempfile.TemporaryFile() as errors, proxy(
+    {"capture": True}, CAPTURE_URL=metric_url, MAX_CAPTURE_EXPORTS="1",
+    FLUENT_BIT_URL=collector + "/logs", OTEL_EXPORTER_OTLP_ENDPOINT=collector,
+    OFFLOAD_LARGE_CAPTURES="true", MAX_BODY_BYTES=str(len(large_body) + 1), stderr=errors,
+) as call:
+    try:
+        assert call("/large", "POST", large_body)[:2] == (200, b"A" + large_body)
+        eventually(lambda: metric_server.active == 1)
+        record = json.loads(metric_server.received[0][1])
+        assert base64.b64decode(record["response_base64"]) == b"A" + large_body
+        assert call("/busy")[:2] == (200, b"A")
+        eventually(lambda: diagnostic_bytes(errors) == b"export capacity exhausted\n")
+        for path in ("/logs", "/v1/metrics"):
+            eventually(lambda: sum(e[:2] == ("collector", path) for e in events) == 2)
+        assert len(metric_server.received) == 1
+    finally:
+        release.set()
+    check_recovery(call, errors, 1)
+    assert json.loads(metric_server.received[1][1])["target"] == "/recovered"
+print("PASS stalled replay upload preserves logs and metrics and releases on success")
+
+with socket.socket() as offline, tempfile.TemporaryFile() as errors:
+    offline.bind(("127.0.0.1", 0))
+    with proxy({"capture": True}, CAPTURE_URL=f"http://127.0.0.1:{offline.getsockname()[1]}",
+               MAX_CAPTURE_EXPORTS="1", stderr=errors) as call:
+        for i in range(2):
+            assert call("/offline")[:2] == (200, b"A")
+            eventually(lambda: diagnostic_bytes(errors) == b"export failed\n" * (i + 1))
+print("PASS disconnected replay collector releases capture permits")
+
 with socket.socket() as offline, tempfile.TemporaryFile() as errors:
     offline.bind(("127.0.0.1", 0))
     with proxy(FLUENT_BIT_URL=f"http://127.0.0.1:{offline.getsockname()[1]}",
