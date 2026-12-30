@@ -462,6 +462,22 @@ with proxy({"capture":True}, CAPTURE_URL=collector+"/records") as call:
     ]
 print("PASS fixed-length capture including zero bytes and HEAD")
 
+with proxy({"capture": True}, CAPTURE_URL=collector + "/records", TRUST_REQUEST_ID="true") as call:
+    conn = http.client.HTTPConnection(call.address, timeout=5)
+    extra = "x" * 60000
+    conn.request("POST", "/fixed", b"\x00", {
+        "X-Request-ID": "replay-42", "Content-Type": "application/custom", "X-Big": extra,
+    })
+    assert conn.getresponse().read() == b"A\x00"
+    conn.close()
+    eventually(lambda: len(recordings()) == 1)
+    assert next(e[2] for e in events if e[0] == "A")["X-Big"] == extra
+    record, = recordings()
+    assert record["request_id"] == "replay-42"
+    assert record["request_type"] == "application/custom"
+    assert record["request_base64"] == "AA==" and record["response_base64"] == "QQA="
+print("PASS large request headers forwarded while replay preserves ID, content type and bytes")
+
 def fill_pipe(wr):
     os.set_blocking(wr, False)
     size = 0
