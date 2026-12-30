@@ -94,6 +94,7 @@ pub struct Export {
     logs: Option<Url>,
     pub capture: Option<Url>,
     slots: Arc<Semaphore>,
+    capture_slots: Option<Arc<Semaphore>>,
     log_slots: Option<Arc<Semaphore>>,
     metrics_slots: Option<Arc<Semaphore>>,
     connections: Arc<Semaphore>,
@@ -162,6 +163,7 @@ impl Export {
             capture: endpoint("CAPTURE_URL"),
             slots: Arc::new(Semaphore::new(limit)),
             metrics_slots: sublimit("MAX_OTLP_EXPORTS"),
+            capture_slots: sublimit("MAX_CAPTURE_EXPORTS"),
             log_slots: sublimit("MAX_LOG_EXPORTS"),
             connections: Arc::new(Semaphore::new(limit)),
             stop_reading: Arc::default(),
@@ -215,11 +217,11 @@ impl Export {
         let connections = self.connections.clone();
         let stop_reading = self.stop_reading.clone();
         tokio::spawn(async move {
-            let (request, slot) = match payload {
-                Payload::Ready(data) => (client.post(url).json(&data), slot),
+            let (request, slot, sink_slot) = match payload {
+                Payload::Ready(data) => (client.post(url).json(&data), slot, sink_slot),
                 Payload::LargeCapture(encode) => {
                     // Keep admission with the work even if this task is cancelled.
-                    let prepare = move || (client.post(url).json(&encode()), slot);
+                    let prepare = move || (client.post(url).json(&encode()), slot, sink_slot);
                     let Ok(prepared) = tokio::task::spawn_blocking(prepare).await else {
                         diagnostic(stderr.as_ref(), "export failed\n");
                         return;
@@ -347,7 +349,7 @@ impl Export {
         }
         let offload =
             self.offload_captures && body.len().saturating_add(call.body.len()) >= OFFLOAD_BYTES;
-        self.post_payload(&self.capture, None, || {
+        self.post_payload(&self.capture, self.capture_slots.as_ref(), || {
             let fields = self.capture_fields.clone();
             let hop = self.hop.clone();
             let encode = move || fields.apply(json!({
@@ -480,6 +482,7 @@ mod tests {
         let export = Export::new(None);
         assert!(export.metrics_slots.is_none());
         assert!(export.log_slots.is_none());
+        assert!(export.capture_slots.is_none());
     }
 
     #[test]
