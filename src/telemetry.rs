@@ -94,6 +94,7 @@ pub struct Export {
     logs: Option<Url>,
     pub capture: Option<Url>,
     slots: Arc<Semaphore>,
+    log_slots: Option<Arc<Semaphore>>,
     metrics_slots: Option<Arc<Semaphore>>,
     connections: Arc<Semaphore>,
     stop_reading: Arc<tokio::sync::Notify>,
@@ -103,16 +104,18 @@ fn endpoint(key: &str) -> Option<Url> {
     env::var_os(key).map(|_| url(key))
 }
 
+fn sublimit(key: &str) -> Option<Arc<Semaphore>> {
+    env::var(key).ok().map(|raw| {
+        let limit = raw
+            .parse::<std::num::NonZeroUsize>()
+            .unwrap_or_else(|_| panic!("{key} must be a positive integer"));
+        Arc::new(Semaphore::new(limit.get()))
+    })
+}
+
 impl Export {
     pub fn new(writers: Option<Writers>) -> Self {
         let limit = number("MAX_EXPORTS", 32);
-        let metrics_slots = env::var("MAX_OTLP_EXPORTS").ok().map(|raw| {
-            let sublimit: usize = raw
-                .parse()
-                .expect("MAX_OTLP_EXPORTS expected positive integer");
-            assert!(sublimit > 0, "MAX_OTLP_EXPORTS must be positive");
-            Arc::new(Semaphore::new(sublimit))
-        });
         Self {
             writers,
             hop: setting("PROXY_NAME", "edge"),
@@ -158,7 +161,8 @@ impl Export {
             logs: endpoint("FLUENT_BIT_URL"),
             capture: endpoint("CAPTURE_URL"),
             slots: Arc::new(Semaphore::new(limit)),
-            metrics_slots,
+            metrics_slots: sublimit("MAX_OTLP_EXPORTS"),
+            log_slots: sublimit("MAX_LOG_EXPORTS"),
             connections: Arc::new(Semaphore::new(limit)),
             stop_reading: Arc::default(),
         }
@@ -176,26 +180,30 @@ impl Export {
         }
     }
 
-    fn post(&self, target: &Option<Url>, build: impl FnOnce() -> Value) {
-        self.post_payload(target, false, || Payload::Ready(build()));
+    fn post_log(&self, target: &Option<Url>, build: impl FnOnce() -> Value) {
+        self.post_payload(target, self.log_slots.as_ref(), || Payload::Ready(build()));
     }
 
     fn post_metrics(&self, target: &Option<Url>, build: impl FnOnce() -> Value) {
-        self.post_payload(target, true, || Payload::Ready(build()));
+        self.post_payload(target, self.metrics_slots.as_ref(), || {
+            Payload::Ready(build())
+        });
     }
 
-    fn post_payload(&self, target: &Option<Url>, metrics: bool, build: impl FnOnce() -> Payload) {
+    fn post_payload(
+        &self,
+        target: &Option<Url>,
+        sublimit: Option<&Arc<Semaphore>>,
+        build: impl FnOnce() -> Payload,
+    ) {
         let Some(url) = target.clone() else { return };
         let stderr = self.writers.as_ref().map(|w| &w.stderr);
-        let metrics_slot = match (&self.metrics_slots, metrics) {
-            (Some(slots), true) => match slots.clone().try_acquire_owned() {
-                Ok(slot) => Some(slot),
-                Err(_) => {
-                    diagnostic(stderr, "export capacity exhausted\n");
-                    return;
-                }
-            },
-            _ => None,
+        let Ok(sink_slot) = sublimit
+            .map(|slots| slots.clone().try_acquire_owned())
+            .transpose()
+        else {
+            diagnostic(stderr, "export capacity exhausted\n");
+            return;
         };
         let Ok(slot) = self.slots.clone().try_acquire_owned() else {
             diagnostic(stderr, "export capacity exhausted\n");
@@ -254,7 +262,7 @@ impl Export {
                 let deadline = tokio::time::sleep(Duration::from_millis(50));
                 tokio::pin!(cancelled, deadline);
                 drop(slot);
-                drop(metrics_slot);
+                drop(sink_slot);
                 let mut remaining = ACK_LIMIT;
                 while remaining > 0 {
                     tokio::select! {
@@ -291,7 +299,7 @@ impl Export {
             } else {
                 println!("{event}");
             }
-            self.post(&self.logs, || event);
+            self.post_log(&self.logs, || event);
         }
         if self.metrics.is_none() {
             return;
@@ -339,7 +347,7 @@ impl Export {
         }
         let offload =
             self.offload_captures && body.len().saturating_add(call.body.len()) >= OFFLOAD_BYTES;
-        self.post_payload(&self.capture, false, || {
+        self.post_payload(&self.capture, None, || {
             let fields = self.capture_fields.clone();
             let hop = self.hop.clone();
             let encode = move || fields.apply(json!({
@@ -428,7 +436,9 @@ mod tests {
         export.slots = Arc::new(Semaphore::new(1));
         let _held = export.slots.try_acquire().unwrap();
         let target = Some(Url::parse("http://localhost/capture").unwrap());
-        export.post(&target, || panic!("built a payload without an export slot"));
+        export.post_payload(&target, None, || {
+            panic!("built a payload without an export slot")
+        });
     }
 
     #[test]
@@ -466,8 +476,22 @@ mod tests {
     }
 
     #[test]
-    fn metrics_sublimit_is_unset_by_default() {
-        assert!(Export::new(None).metrics_slots.is_none());
+    fn sublimits_are_unset_by_default() {
+        let export = Export::new(None);
+        assert!(export.metrics_slots.is_none());
+        assert!(export.log_slots.is_none());
+    }
+
+    #[test]
+    fn global_rejection_returns_log_permit() {
+        let mut export = Export::new(None);
+        let logs = Arc::new(Semaphore::new(1));
+        export.log_slots = Some(logs.clone());
+        export.slots = Arc::new(Semaphore::new(1));
+        let _held = export.slots.try_acquire().unwrap();
+        let target = Some(Url::parse("http://localhost/logs").unwrap());
+        export.post_log(&target, || panic!("built a log without a global slot"));
+        assert_eq!(logs.available_permits(), 1);
     }
 
     #[tokio::test]
