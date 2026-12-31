@@ -236,7 +236,7 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Result<Response, St
         Err(code) => {
             if capture {
                 app.export
-                    .record(call, index, code, HeaderMap::new(), Vec::new());
+                    .record(call.into(), index, code, HeaderMap::new(), Vec::new());
             }
             return Err(code);
         }

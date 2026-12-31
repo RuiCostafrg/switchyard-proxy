@@ -327,6 +327,28 @@ impl Export {
     }
 }
 
+// Keep only replay metadata while the response streams. A parsed header
+// value can share the entire request buffer, so copy the content type.
+pub(super) struct RecordedRequest {
+    method: axum::http::Method,
+    target: String,
+    request_id: axum::http::HeaderValue,
+    request_type: Option<String>,
+    body: Bytes,
+}
+
+impl From<Call> for RecordedRequest {
+    fn from(mut call: Call) -> Self {
+        Self {
+            method: call.method,
+            target: call.target,
+            request_id: call.headers.remove("x-request-id").unwrap(),
+            request_type: content_type(&call.headers).map(str::to_owned),
+            body: call.body,
+        }
+    }
+}
+
 impl Export {
     pub fn captures_request_body(&self) -> bool {
         self.capture_fields.includes("request_base64")
@@ -334,7 +356,7 @@ impl Export {
 
     pub fn record(
         &self,
-        mut call: Call,
+        mut call: RecordedRequest,
         index: usize,
         status: StatusCode,
         headers: HeaderMap,
@@ -353,8 +375,8 @@ impl Export {
             let fields = self.capture_fields.clone();
             let hop = self.hop.clone();
             let encode = move || fields.apply(json!({
-                "request_id":call.headers["x-request-id"].to_str().unwrap(),"hop":hop,"version":1,"upstream":(["A","B"][index]),"method":call.method.as_str(),
-                "target":call.target,"request_type":content_type(&call.headers),
+                "request_id":call.request_id.to_str().unwrap(),"hop":hop,"version":1,"upstream":(["A","B"][index]),"method":call.method.as_str(),
+                "target":call.target,"request_type":call.request_type,
                 "request_base64":keep_request.then(|| STANDARD.encode(&call.body)),"status":status.as_u16(),
                 "response_type":content_type(&headers),"response_base64":fields.includes("response_base64").then(|| STANDARD.encode(body))
             }));
@@ -382,6 +404,7 @@ pub fn capture_stream(
     if !app.export.captures_request_body() {
         call.body = Bytes::new();
     }
+    let call = RecordedRequest::from(call);
     let keep_response = fields.includes("response_base64");
     // Hyper can stop polling as soon as the declared byte count is sent.
     // Use the decoded body size hint (zero for HEAD), not the raw header.
