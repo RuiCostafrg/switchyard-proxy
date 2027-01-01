@@ -95,7 +95,7 @@ fn try_admit(slots: &Arc<Semaphore>, sublimit: Option<&Arc<Semaphore>>) -> Optio
     Some((slot, sink_slot))
 }
 
-// Only the batch worker may wait. Take the OTLP sublimit first so a waiting
+// Only the batch worker may wait. Take the sink sublimit first so a waiting
 // batch never holds a global exhaust slot while the sink is full.
 async fn admit(slots: &Arc<Semaphore>, sublimit: Option<&Arc<Semaphore>>) -> Permits {
     let sink_slot = match sublimit {
@@ -186,7 +186,6 @@ fn metric_payload(points: Vec<Value>) -> Value {
 }
 
 struct QueuedPoint {
-    at: tokio::time::Instant,
     attributes: Vec<Value>,
     sum: f64,
 }
@@ -227,55 +226,53 @@ fn aggregate_points(observations: Vec<QueuedPoint>, start_ns: u128, end_ns: u128
         .collect()
 }
 
-struct MetricsBatcher {
-    sender: std::sync::Mutex<Option<mpsc::Sender<QueuedPoint>>>,
+type Queued<T> = (tokio::time::Instant, T);
+
+struct Batcher<T> {
+    sender: std::sync::Mutex<Option<mpsc::Sender<Queued<T>>>>,
     worker: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
-impl MetricsBatcher {
-    #[allow(clippy::too_many_arguments)]
+impl<T: Send + 'static> Batcher<T> {
     fn spawn(
-        url: Url,
-        max_points: usize,
-        delay: Duration,
-        client: Client,
-        slots: Arc<Semaphore>,
-        metrics_slots: Option<Arc<Semaphore>>,
-        connections: Arc<Semaphore>,
-        stop_reading: Arc<Notify>,
-        stderr: Option<SyncSender<&'static str>>,
-    ) -> Self {
-        let (sender, receiver) = mpsc::channel(max_points);
-        let started = std::time::Instant::now();
-        let window_origin_ns = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
+        export: &Export,
+        target: &Option<Url>,
+        sink_slots: &Option<Arc<Semaphore>>,
+        size_key: &str,
+        delay_key: &str,
+        encode: impl FnMut(Vec<T>) -> Value + Send + 'static,
+    ) -> Option<Arc<Self>> {
+        let max_items = positive_env(size_key)?.get();
+        let url = target.clone()?;
+        // Plain unit tests construct Export outside a runtime.
+        tokio::runtime::Handle::try_current().ok()?;
+        let delay = env::var(delay_key)
+            .map(|value| timeout_ms(delay_key, &value))
+            .unwrap_or(Duration::from_millis(50));
+        let (sender, receiver) = mpsc::channel(max_items);
         let worker = tokio::spawn(
-            MetricsWorker {
+            BatchWorker {
                 receiver,
+                encode,
                 url,
-                max_points,
+                max_items,
                 delay,
-                client,
-                slots,
-                metrics_slots,
-                connections,
-                stop_reading,
-                stderr,
-                started,
-                window_origin_ns,
-                window_start_ns: window_origin_ns,
+                client: export.client.clone(),
+                slots: export.slots.clone(),
+                sink_slots: sink_slots.clone(),
+                connections: export.connections.clone(),
+                stop_reading: export.stop_reading.clone(),
+                stderr: export.writers.as_ref().map(|w| w.stderr.clone()),
             }
             .run(),
         );
-        Self {
+        Some(Arc::new(Self {
             sender: std::sync::Mutex::new(Some(sender)),
             worker: std::sync::Mutex::new(Some(worker)),
-        }
+        }))
     }
 
-    fn reserve(&self) -> Option<mpsc::OwnedPermit<QueuedPoint>> {
+    fn reserve(&self) -> Option<mpsc::OwnedPermit<Queued<T>>> {
         let sender = self.sender.lock().unwrap().as_ref()?.clone();
         sender.try_reserve_owned().ok()
     }
@@ -286,44 +283,49 @@ impl MetricsBatcher {
     }
 }
 
-struct MetricsWorker {
-    receiver: mpsc::Receiver<QueuedPoint>,
+struct BatchWorker<T, F> {
+    encode: F,
+    receiver: mpsc::Receiver<Queued<T>>,
     url: Url,
-    max_points: usize,
+    max_items: usize,
     delay: Duration,
     client: Client,
     slots: Arc<Semaphore>,
-    metrics_slots: Option<Arc<Semaphore>>,
+    sink_slots: Option<Arc<Semaphore>>,
     connections: Arc<Semaphore>,
     stop_reading: Arc<Notify>,
     stderr: Option<SyncSender<&'static str>>,
-    started: std::time::Instant,
-    window_origin_ns: u128,
-    window_start_ns: u128,
 }
 
-impl MetricsWorker {
-    fn flush_window(&mut self) -> (u128, u128) {
-        let start_ns = self.window_start_ns;
-        let now_ns = self
-            .window_origin_ns
-            .saturating_add(self.started.elapsed().as_nanos());
-        let end_ns = now_ns.max(start_ns.saturating_add(1));
-        self.window_start_ns = end_ns;
-        (start_ns, end_ns)
+// Each OTLP worker owns one contiguous sequence of delta windows.
+fn metric_encoder() -> impl FnMut(Vec<QueuedPoint>) -> Value {
+    let started = std::time::Instant::now();
+    let origin = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mut start = origin;
+    move |batch| {
+        let now = origin.saturating_add(started.elapsed().as_nanos());
+        let end = now.max(start.saturating_add(1));
+        let points = aggregate_points(batch, start, end);
+        start = end;
+        metric_payload(points)
     }
+}
 
+impl<T, F: FnMut(Vec<T>) -> Value> BatchWorker<T, F> {
     async fn run(mut self) {
-        let mut batch = Vec::with_capacity(self.max_points);
+        let mut batch = Vec::with_capacity(self.max_items);
         let mut deadline: Option<tokio::time::Instant> = None;
         loop {
             if !batch.is_empty()
-                && (batch.len() >= self.max_points
+                && (batch.len() >= self.max_items
                     || deadline.is_some_and(|expires| expires <= tokio::time::Instant::now()))
             {
-                while batch.len() < self.max_points {
+                while batch.len() < self.max_items {
                     match self.receiver.try_recv() {
-                        Ok(queued) => batch.push(queued),
+                        Ok((_, queued)) => batch.push(queued),
                         Err(_) => break,
                     }
                 }
@@ -345,27 +347,25 @@ impl MetricsWorker {
                 }
                 None => self.receiver.recv().await,
             };
-            let Some(queued) = item else {
+            let Some((at, queued)) = item else {
                 self.flush(&mut batch).await;
                 break;
             };
-            let point_deadline = queued.at + self.delay;
+            let item_deadline = at + self.delay;
             deadline = Some(match deadline {
-                Some(expires) => expires.min(point_deadline),
-                None => point_deadline,
+                Some(expires) => expires.min(item_deadline),
+                None => item_deadline,
             });
             batch.push(queued);
         }
     }
 
-    async fn flush(&mut self, batch: &mut Vec<QueuedPoint>) {
+    async fn flush(&mut self, batch: &mut Vec<T>) {
         if batch.is_empty() {
             return;
         }
-        let permits = admit(&self.slots, self.metrics_slots.as_ref()).await;
-        let (start_ns, end_ns) = self.flush_window();
-        let points = aggregate_points(std::mem::take(batch), start_ns, end_ns);
-        let payload = metric_payload(points);
+        let permits = admit(&self.slots, self.sink_slots.as_ref()).await;
+        let payload = (self.encode)(std::mem::take(batch));
         spawn_delivery(
             self.client.clone(),
             self.url.clone(),
@@ -404,7 +404,8 @@ pub struct Export {
     metrics_slots: Option<Arc<Semaphore>>,
     connections: Arc<Semaphore>,
     stop_reading: Arc<tokio::sync::Notify>,
-    metrics_batcher: Option<Arc<MetricsBatcher>>,
+    metrics_batcher: Option<Arc<Batcher<QueuedPoint>>>,
+    log_batcher: Option<Arc<Batcher<Value>>>,
 }
 
 fn endpoint(key: &str) -> Option<Url> {
@@ -438,28 +439,9 @@ impl Export {
         let metrics_slots = sublimit("MAX_OTLP_EXPORTS");
         let connections = Arc::new(Semaphore::new(limit));
         let stop_reading = Arc::new(Notify::new());
-        let batch_points = positive_env("OTLP_BATCH_POINTS");
-        let batch_delay = env::var("OTLP_BATCH_MS")
-            .map(|value| timeout_ms("OTLP_BATCH_MS", &value))
-            .unwrap_or(Duration::from_millis(50));
-        let stderr = writers.as_ref().map(|w| w.stderr.clone());
-        // Plain unit tests construct Export outside a runtime.
-        let has_runtime = tokio::runtime::Handle::try_current().is_ok();
-        let metrics_batcher = match (metrics.as_ref(), batch_points, has_runtime) {
-            (Some(url), Some(max_points), true) => Some(Arc::new(MetricsBatcher::spawn(
-                url.clone(),
-                max_points.get(),
-                batch_delay,
-                client.clone(),
-                slots.clone(),
-                metrics_slots.clone(),
-                connections.clone(),
-                stop_reading.clone(),
-                stderr,
-            ))),
-            _ => None,
-        };
-        Self {
+        let logs = endpoint("FLUENT_BIT_URL");
+        let log_slots = sublimit("MAX_LOG_EXPORTS");
+        let mut export = Self {
             writers,
             hop: setting("PROXY_NAME", "edge"),
             access_fields: Fields::read(
@@ -494,28 +476,50 @@ impl Export {
             )),
             client,
             metrics,
-            logs: endpoint("FLUENT_BIT_URL"),
+            logs,
+            log_batcher: None,
             capture: endpoint("CAPTURE_URL"),
             slots,
             metrics_slots,
             capture_slots: sublimit("MAX_CAPTURE_EXPORTS"),
-            log_slots: sublimit("MAX_LOG_EXPORTS"),
+            log_slots,
             connections,
             stop_reading,
-            metrics_batcher,
-        }
+            metrics_batcher: None,
+        };
+        export.metrics_batcher = Batcher::spawn(
+            &export,
+            &export.metrics,
+            &export.metrics_slots,
+            "OTLP_BATCH_POINTS",
+            "OTLP_BATCH_MS",
+            metric_encoder(),
+        );
+        export.log_batcher = Batcher::spawn(
+            &export,
+            &export.logs,
+            &export.log_slots,
+            "LOG_BATCH_RECORDS",
+            "LOG_BATCH_MS",
+            Value::Array,
+        );
+        export
     }
 
-    // Create before serving, when all permits are free. Retain only the
-    // semaphore so the drain cannot keep App or the log writers alive.
+    // Create before serving, when all permits are free.
     pub fn shutdown_drain(&self) -> impl Future<Output = ()> + use<> {
         let slots = self.slots.clone();
-        let batcher = self.metrics_batcher.clone();
+        let metrics = self.metrics_batcher.clone();
+        let logs = self.log_batcher.clone();
         let limit = u32::try_from(slots.available_permits())
             .expect("MAX_EXPORTS must fit in u32 for shutdown drain");
         async move {
-            if let Some(batcher) = batcher {
-                let mut worker = AbortOnDrop(batcher.stop());
+            // Close both queues before waiting so both partial batches can flush.
+            let workers = [
+                AbortOnDrop(metrics.and_then(|b| b.stop())),
+                AbortOnDrop(logs.and_then(|b| b.stop())),
+            ];
+            for mut worker in workers {
                 if let Some(handle) = worker.0.as_mut() {
                     let _ = handle.await;
                 }
@@ -527,6 +531,17 @@ impl Export {
     }
 
     fn post_log(&self, target: &Option<Url>, build: impl FnOnce() -> Value) {
+        if let Some(batcher) = &self.log_batcher {
+            if let Some(permit) = batcher.reserve() {
+                drop(permit.send((tokio::time::Instant::now(), build())));
+            } else {
+                diagnostic(
+                    self.writers.as_ref().map(|w| &w.stderr),
+                    "export capacity exhausted\n",
+                );
+            }
+            return;
+        }
         self.post_payload(target, self.log_slots.as_ref(), || Payload::Ready(build()));
     }
 
@@ -592,13 +607,11 @@ impl Export {
                 diagnostic(stderr, "export capacity exhausted\n");
                 return;
             };
-            let attributes = self.metric_attributes(route, service, shadow, status);
-            let at = tokio::time::Instant::now();
-            drop(permit.send(QueuedPoint {
-                at,
-                attributes,
+            let point = QueuedPoint {
+                attributes: self.metric_attributes(route, service, shadow, status),
                 sum: ms,
-            }));
+            };
+            drop(permit.send((tokio::time::Instant::now(), point)));
             return;
         }
         self.post_metrics(&self.metrics, || {
@@ -853,28 +866,23 @@ mod tests {
     #[test]
     fn batch_aggregates_identical_attributes_and_keeps_distinct_labels() {
         let export = Export::new(None);
-        let at = tokio::time::Instant::now();
         let first = export.metric_attributes("/a", "A", false, 200);
         let second = export.metric_attributes("/b", "A", false, 200);
         let points = aggregate_points(
             vec![
                 QueuedPoint {
-                    at,
                     attributes: first.clone(),
                     sum: 1.25,
                 },
                 QueuedPoint {
-                    at,
                     attributes: second.clone(),
                     sum: 2.5,
                 },
                 QueuedPoint {
-                    at,
                     attributes: first.clone(),
                     sum: 3.5,
                 },
                 QueuedPoint {
-                    at,
                     attributes: second.clone(),
                     sum: 0.5,
                 },
