@@ -105,7 +105,7 @@ def eventually(check):
 
 
 @contextlib.contextmanager
-def proxy(policy=None, routes=None, stdout=None, stderr=None, **extra):
+def proxy(policy=None, routes=None, stdout=None, stderr=None, release_on_terminate=None, **extra):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -133,6 +133,8 @@ def proxy(policy=None, routes=None, stdout=None, stderr=None, **extra):
         yield request
     finally:
         proc.terminate()
+        if release_on_terminate is not None:
+            release_on_terminate.set()
         try:
             assert proc.wait(timeout=5) == 0
         except subprocess.TimeoutExpired:
@@ -1280,25 +1282,71 @@ with tempfile.TemporaryFile() as output:
         ("/logs", lines[:3]), ("/logs", lines[3:])]
 print("PASS log arrays preserve filtered stdout records and flush idle partials")
 
-# One POST in flight, one batch waiting for its slot and one queued.
-release = metric_server.reset(hold=True)
-with tempfile.TemporaryFile() as errors, proxy(
-    FLUENT_BIT_URL=metric_url, LOG_BATCH_RECORDS="2", LOG_BATCH_MS="10000",
-    MAX_LOG_EXPORTS="1", MAX_EXPORTS="2", stderr=errors,
-) as call:
-    try:
-        for i in range(7):
+# An inactive batcher must ignore its delay, even with a configured sink or size.
+for endpoint, size, delay in [
+    ("FLUENT_BIT_URL", "LOG_BATCH_RECORDS", "LOG_BATCH_MS"),
+    ("OTEL_EXPORTER_OTLP_ENDPOINT", "OTLP_BATCH_POINTS", "OTLP_BATCH_MS"),
+]:
+    for inactive in ({endpoint: collector}, {size: "2"}):
+        with proxy(**inactive, **{delay: "invalid"}) as call:
             assert call()[:2] == (200, b"A")
-            if i == 1:
-                eventually(lambda: metric_server.active == 1)
-        eventually(lambda: diagnostic_bytes(errors) == b"export capacity exhausted\n")
-        assert len(metric_server.received) == 1
-    finally:
-        release.set()
-    eventually(lambda: metric_server.completed == 3)
-    assert metric_server.peak == 1
-    assert [len(json.loads(body)) for _, body in metric_server.received] == [2, 2, 2]
-print("PASS delayed log batches bound the queue and recover after overflow")
+    invalid = subprocess.run(
+        [os.path.join(os.getenv("CARGO_TARGET_DIR", "target"), "debug", "switchyard-proxy")],
+        env={"SERVICE_A": a, "SERVICE_B": b, "LISTEN": "127.0.0.1:0",
+             endpoint: collector, size: "2", delay: "invalid"},
+        capture_output=True, timeout=5,
+    )
+    assert invalid.returncode != 0 and f"{delay} must be a positive integer".encode() in invalid.stderr
+print("PASS only active log and OTLP batchers validate flush delays")
+
+# One held POST leaves room for at most one waiting batch and one queued.
+# The worker may consume part of the queue during the burst.
+paths = [f"/overflow-{i}" for i in range(10)]
+release = metric_server.reset(hold=True)
+with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
+    with proxy(
+        routes=[{"path": path, "policy": {}} for path in paths],
+        FLUENT_BIT_URL=metric_url, LOG_BATCH_RECORDS="2", LOG_BATCH_MS="10000",
+        MAX_LOG_EXPORTS="1", MAX_EXPORTS="2", EXPORT_DRAIN_MS="2000",
+        stdout=output, stderr=errors,
+    ) as call:
+        try:
+            for i, path in enumerate(paths):
+                assert call(path)[:2] == (200, b"A")
+                if i == 1:
+                    eventually(lambda: metric_server.active == 1)
+            assert len(metric_server.received) == 1
+        finally:
+            release.set()
+    output.seek(0)
+    lines = [json.loads(line) for line in output]
+    assert [line["route"] for line in lines] == paths
+    batches = [json.loads(body) for _, body in metric_server.received]
+    assert metric_server.peak == 1 and all(1 <= len(batch) <= 2 for batch in batches)
+    delivered = [event for batch in batches for event in batch]
+    assert 4 <= len(delivered) <= 6
+    delivered_paths = {event["route"] for event in delivered}
+    assert delivered == [line for line in lines if line["route"] in delivered_paths]
+    assert diagnostic_bytes(errors) == b"export capacity exhausted\n" * (len(lines) - len(delivered))
+print("PASS delayed log batches bound the queue and account for every stdout record")
+
+# A full batch occupies the only global slot when shutdown starts. The drain
+# must wait for the partial batch's response too, including its diagnostic.
+release = metric_server.reset(hold=True, delay=.1, status=503)
+with tempfile.TemporaryFile() as errors:
+    with proxy(
+        FLUENT_BIT_URL=metric_url, LOG_BATCH_RECORDS="2", LOG_BATCH_MS="10000",
+        MAX_EXPORTS="1", EXPORT_DRAIN_MS="2000", stderr=errors, release_on_terminate=release,
+    ) as call:
+        assert call()[:2] == (200, b"A")
+        assert call()[:2] == (200, b"A")
+        eventually(lambda: metric_server.active == 1)
+        assert call("/fail")[:2] == (503, b"A")
+        assert metric_server.active == 1
+    assert diagnostic_bytes(errors) == b"export failed\n" * 2
+    assert [[event["status"] for event in json.loads(body)]
+            for _, body in metric_server.received] == [[200, 200], [503]]
+print("PASS shutdown drains a partial log batch behind a busy global slot")
 
 # Leave an OTLP partial blocked behind a held POST. Shutdown must still start
 # the log partial within the same drain budget.

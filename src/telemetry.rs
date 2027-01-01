@@ -242,14 +242,13 @@ impl<T: Send + 'static> Batcher<T> {
         delay_key: &str,
         encode: impl FnMut(Vec<T>) -> Value + Send + 'static,
     ) -> Option<Arc<Self>> {
-        let size = positive_env(size_key);
-        let delay = env::var(delay_key)
-            .map(|value| timeout_ms(delay_key, &value))
-            .unwrap_or(Duration::from_millis(50));
-        let max_items = size?.get();
+        let max_items = positive_env(size_key)?.get();
         let url = target.clone()?;
         // Plain unit tests construct Export outside a runtime.
         tokio::runtime::Handle::try_current().ok()?;
+        let delay = env::var(delay_key)
+            .map(|value| timeout_ms(delay_key, &value))
+            .unwrap_or(Duration::from_millis(50));
         let (sender, receiver) = mpsc::channel(max_items);
         let worker = tokio::spawn(
             BatchWorker {
