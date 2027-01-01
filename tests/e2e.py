@@ -1099,8 +1099,8 @@ finally:
 eventually(lambda: metric_server.completed == 1)
 print("PASS OTLP batching shutdown drain waits for partial flush and respects its deadline")
 
-# Queued observations past their flush deadline flush immediately when permits recover.
-batch_routes = [{"path": f"/batch-queued-{i}", "policy": {}} for i in range(12)]
+# Leave three points queued behind a full batch. A fourth would trigger a size flush.
+batch_routes = [{"path": f"/batch-queued-{i}", "policy": {}} for i in range(11)]
 release = metric_server.reset(hold=True)
 with tempfile.TemporaryFile() as errors, proxy(
     {"access": {"percent": 0}},
@@ -1116,7 +1116,7 @@ with tempfile.TemporaryFile() as errors, proxy(
         for i in range(4, 8):
             assert call(f"/batch-queued-{i}")[:2] == (200, b"A")
         time.sleep(.05)
-        for i in range(8, 12):
+        for i in range(8, 11):
             assert call(f"/batch-queued-{i}")[:2] == (200, b"A")
         time.sleep(.6)
         assert diagnostic_bytes(errors) == b""
@@ -1130,7 +1130,7 @@ with tempfile.TemporaryFile() as errors, proxy(
         assert [routes(points) for points in bodies] == [
             [f"/batch-queued-{i}" for i in range(4)],
             [f"/batch-queued-{i}" for i in range(4, 8)],
-            [f"/batch-queued-{i}" for i in range(8, 12)],
+            [f"/batch-queued-{i}" for i in range(8, 11)],
         ]
         windows = [
             (int(points[0]["startTimeUnixNano"]), int(points[0]["timeUnixNano"]))
