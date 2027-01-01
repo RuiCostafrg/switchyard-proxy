@@ -84,61 +84,43 @@ enum Payload {
     LargeCapture(Box<dyn FnOnce() -> Value + Send>),
 }
 
-struct Lease {
-    slot: Option<OwnedSemaphorePermit>,
-    sink_slot: Option<OwnedSemaphorePermit>,
-    freed: Arc<Notify>,
-}
+type Permits = (OwnedSemaphorePermit, Option<OwnedSemaphorePermit>);
 
-impl Lease {
-    fn release(&mut self) {
-        let released = self.slot.take().is_some() || self.sink_slot.take().is_some();
-        if released {
-            self.freed.notify_waiters();
-        }
-    }
-}
-
-impl Drop for Lease {
-    fn drop(&mut self) {
-        self.release();
-    }
-}
-
-fn try_admit(
-    slots: &Arc<Semaphore>,
-    sublimit: Option<&Arc<Semaphore>>,
-    freed: &Arc<Notify>,
-) -> Option<Lease> {
+fn try_admit(slots: &Arc<Semaphore>, sublimit: Option<&Arc<Semaphore>>) -> Option<Permits> {
     let sink_slot = match sublimit {
         Some(limit) => Some(limit.clone().try_acquire_owned().ok()?),
         None => None,
     };
-    let Ok(slot) = slots.clone().try_acquire_owned() else {
-        return None;
+    let slot = slots.clone().try_acquire_owned().ok()?;
+    Some((slot, sink_slot))
+}
+
+// Only the batch worker may wait. Take the OTLP sublimit first so a waiting
+// batch never holds a global exhaust slot while the sink is full.
+async fn admit(slots: &Arc<Semaphore>, sublimit: Option<&Arc<Semaphore>>) -> Permits {
+    let sink_slot = match sublimit {
+        Some(limit) => Some(limit.clone().acquire_owned().await.unwrap()),
+        None => None,
     };
-    Some(Lease {
-        slot: Some(slot),
-        sink_slot,
-        freed: freed.clone(),
-    })
+    let slot = slots.clone().acquire_owned().await.unwrap();
+    (slot, sink_slot)
 }
 
 fn spawn_delivery(
     client: Client,
     url: Url,
     payload: Payload,
-    lease: Lease,
+    permits: Permits,
     connections: Arc<Semaphore>,
     stop_reading: Arc<Notify>,
     stderr: Option<SyncSender<&'static str>>,
 ) {
     tokio::spawn(async move {
-        let (request, mut lease) = match payload {
-            Payload::Ready(data) => (client.post(url).json(&data), lease),
+        let (request, permits) = match payload {
+            Payload::Ready(data) => (client.post(url).json(&data), permits),
             Payload::LargeCapture(encode) => {
                 // Keep admission with the work even if this task is cancelled.
-                let prepare = move || (client.post(url).json(&encode()), lease);
+                let prepare = move || (client.post(url).json(&encode()), permits);
                 match tokio::task::spawn_blocking(prepare).await {
                     Ok(prepared) => prepared,
                     Err(_) => {
@@ -182,7 +164,7 @@ fn spawn_delivery(
             let cancelled = stop_reading.notified();
             let deadline = tokio::time::sleep(Duration::from_millis(50));
             tokio::pin!(cancelled, deadline);
-            lease.release();
+            drop(permits);
             let mut remaining = ACK_LIMIT;
             while remaining > 0 {
                 tokio::select! {
@@ -219,7 +201,6 @@ impl MetricsBatcher {
         metrics_slots: Option<Arc<Semaphore>>,
         connections: Arc<Semaphore>,
         stop_reading: Arc<Notify>,
-        freed: Arc<Notify>,
         stderr: Option<SyncSender<&'static str>>,
     ) -> Self {
         let (sender, receiver) = mpsc::channel(max_points);
@@ -234,7 +215,6 @@ impl MetricsBatcher {
                 metrics_slots,
                 connections,
                 stop_reading,
-                freed,
                 stderr,
             }
             .run(),
@@ -266,7 +246,6 @@ struct MetricsWorker {
     metrics_slots: Option<Arc<Semaphore>>,
     connections: Arc<Semaphore>,
     stop_reading: Arc<Notify>,
-    freed: Arc<Notify>,
     stderr: Option<SyncSender<&'static str>>,
 }
 
@@ -308,21 +287,13 @@ impl MetricsWorker {
         if batch.is_empty() {
             return;
         }
-        let lease = loop {
-            let freed = self.freed.notified();
-            tokio::pin!(freed);
-            freed.as_mut().enable();
-            if let Some(lease) = try_admit(&self.slots, self.metrics_slots.as_ref(), &self.freed) {
-                break lease;
-            }
-            freed.await;
-        };
+        let permits = admit(&self.slots, self.metrics_slots.as_ref()).await;
         let payload = metric_payload(std::mem::take(batch));
         spawn_delivery(
             self.client.clone(),
             self.url.clone(),
             Payload::Ready(payload),
-            lease,
+            permits,
             self.connections.clone(),
             self.stop_reading.clone(),
             self.stderr.clone(),
@@ -356,7 +327,6 @@ pub struct Export {
     metrics_slots: Option<Arc<Semaphore>>,
     connections: Arc<Semaphore>,
     stop_reading: Arc<tokio::sync::Notify>,
-    freed: Arc<Notify>,
     metrics_batcher: Option<Arc<MetricsBatcher>>,
 }
 
@@ -391,7 +361,6 @@ impl Export {
         let metrics_slots = sublimit("MAX_OTLP_EXPORTS");
         let connections = Arc::new(Semaphore::new(limit));
         let stop_reading = Arc::new(Notify::new());
-        let freed = Arc::new(Notify::new());
         let batch_points = positive_env("OTLP_BATCH_POINTS");
         let batch_delay = env::var("OTLP_BATCH_MS")
             .map(|value| timeout_ms("OTLP_BATCH_MS", &value))
@@ -407,7 +376,6 @@ impl Export {
                 metrics_slots.clone(),
                 connections.clone(),
                 stop_reading.clone(),
-                freed.clone(),
                 stderr,
             ))),
             _ => None,
@@ -455,7 +423,6 @@ impl Export {
             log_slots: sublimit("MAX_LOG_EXPORTS"),
             connections,
             stop_reading,
-            freed,
             metrics_batcher,
         }
     }
@@ -498,7 +465,7 @@ impl Export {
     ) {
         let Some(url) = target.clone() else { return };
         let stderr = self.writers.as_ref().map(|w| &w.stderr);
-        let Some(lease) = try_admit(&self.slots, sublimit, &self.freed) else {
+        let Some(permits) = try_admit(&self.slots, sublimit) else {
             diagnostic(stderr, "export capacity exhausted\n");
             return;
         };
@@ -508,7 +475,7 @@ impl Export {
             self.client.clone(),
             url,
             payload,
-            lease,
+            permits,
             self.connections.clone(),
             self.stop_reading.clone(),
             stderr,
@@ -754,6 +721,39 @@ mod tests {
             export.metrics_slots.as_ref().unwrap().available_permits(),
             2
         );
+    }
+
+    #[test]
+    fn explicit_release_frees_global_and_sublimit_permits_immediately() {
+        let slots = Arc::new(Semaphore::new(1));
+        let sink = Arc::new(Semaphore::new(1));
+        let permits = try_admit(&slots, Some(&sink)).unwrap();
+        assert_eq!(slots.available_permits(), 0);
+        assert_eq!(sink.available_permits(), 0);
+        drop(permits);
+        assert_eq!(slots.available_permits(), 1);
+        assert_eq!(sink.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn waiting_batch_admission_takes_sublimit_before_global_slot() {
+        let slots = Arc::new(Semaphore::new(1));
+        let sink = Arc::new(Semaphore::new(1));
+        let held = sink.clone().try_acquire_owned().unwrap();
+        let waiter = {
+            let slots = slots.clone();
+            let sink = sink.clone();
+            tokio::spawn(async move { admit(&slots, Some(&sink)).await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(slots.available_permits(), 1);
+        drop(held);
+        let (slot, sink_slot) = waiter.await.unwrap();
+        assert_eq!(slots.available_permits(), 0);
+        assert!(sink_slot.is_some());
+        drop((slot, sink_slot));
+        assert_eq!(slots.available_permits(), 1);
+        assert_eq!(sink.available_permits(), 1);
     }
 
     #[test]
