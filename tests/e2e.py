@@ -681,6 +681,7 @@ class MetricHandler(BaseHTTPRequestHandler):
             with server.lock:
                 server.active -= 1
                 server.completed += 1
+                server.lock.notify_all()
 
     def log_message(self, *args):
         pass
@@ -692,6 +693,8 @@ class MetricServer(ThreadingHTTPServer):
 
     def reset(self, hold=False, delay=0.0, status=200):
         with self.lock:
+            # Even a timed-out POST can still be finishing in the collector.
+            assert self.lock.wait_for(lambda: self.active == 0, timeout=5)
             self.received.clear()
             self.active = 0
             self.peak = 0
@@ -704,7 +707,8 @@ class MetricServer(ThreadingHTTPServer):
 
 
 metric_server = MetricServer(("127.0.0.1", 0), MetricHandler)
-metric_server.lock = threading.Lock()
+metric_server.lock = threading.Condition()
+metric_server.active = 0
 metric_server.received = []
 threading.Thread(target=metric_server.serve_forever, daemon=True).start()
 metric_url = f"http://127.0.0.1:{metric_server.server_port}"
@@ -952,6 +956,306 @@ with tempfile.TemporaryFile() as errors, proxy(
     assert call("/metric-after-timeout")[:2] == (200, b"A")
     eventually(lambda: len(metric_server.received) == 1)
 print("PASS OTLP sublimit permit released after timeout")
+
+
+def bounded_points(body, status="200"):
+    payload = json.loads(body)
+    assert list(payload) == ["resourceMetrics"]
+    resources = payload["resourceMetrics"]
+    assert len(resources) == 1
+    assert resources[0]["resource"] == {
+        "attributes": [{"key": "service.name", "value": {"stringValue": "switchyard-proxy"}}]
+    }
+    scopes = resources[0]["scopeMetrics"]
+    assert len(scopes) == 1 and len(scopes[0]["metrics"]) == 1
+    metric = scopes[0]["metrics"][0]
+    assert metric["name"] == "switchyard.upstream.duration" and metric["unit"] == "ms"
+    assert metric["histogram"]["aggregationTemporality"] == 1
+    points = metric["histogram"]["dataPoints"]
+    assert points
+    now = time.time_ns()
+    windows = set()
+    for point in points:
+        attrs = {a["key"]: a["value"]["stringValue"] for a in point["attributes"]}
+        assert set(attrs) == {"hop", "route", "upstream", "shadow", "status"}
+        assert attrs["hop"] == "edge" and attrs["upstream"] == "A" and attrs["shadow"] == "false"
+        if status is not None:
+            assert attrs["status"] == status
+        count = int(point["count"])
+        assert count >= 1 and point["count"] == str(count)
+        assert point["bucketCounts"] == [str(count)]
+        assert isinstance(point["sum"], (int, float)) and point["sum"] >= 0
+        start = int(point["startTimeUnixNano"])
+        end = int(point["timeUnixNano"])
+        assert 0 < start <= end <= now
+        windows.add((start, end))
+    assert len(windows) == 1
+    return points
+
+
+def routes(points):
+    return [{a["key"]: a["value"]["stringValue"] for a in p["attributes"]}["route"] for p in points]
+
+
+# Full batches and idle partial flushes preserve labels and contiguous delta windows.
+metric_server.reset()
+with tempfile.TemporaryFile() as errors, proxy(
+    {"access": {"percent": 0}},
+    routes=[{"path": f"/batch-full-{i}", "policy": {}} for i in range(4)]
+    + [{"path": "/batch-idle", "policy": {}}],
+    OTEL_EXPORTER_OTLP_ENDPOINT=metric_url,
+    OTLP_BATCH_POINTS="4", OTLP_BATCH_MS="1000",
+    EXPORT_DRAIN_MS="1000", stderr=errors, stdout=subprocess.DEVNULL,
+) as call:
+    for i in range(4):
+        assert call(f"/batch-full-{i}")[:2] == (200, b"A")
+    eventually(lambda: len(metric_server.received) == 1)
+    points = bounded_points(metric_server.received[0][1])
+    assert len(points) == 4
+    assert routes(points) == [f"/batch-full-{i}" for i in range(4)]
+    assert diagnostic_bytes(errors) == b""
+    time.sleep(.05)
+    assert len(metric_server.received) == 1
+    assert call("/batch-idle")[:2] == (200, b"A")
+    eventually(lambda: len(metric_server.received) == 2)
+    partial = bounded_points(metric_server.received[1][1])
+    assert len(partial) == 1 and routes(partial) == ["/batch-idle"]
+    assert diagnostic_bytes(errors) == b""
+    first_window = (
+        int(points[0]["startTimeUnixNano"]),
+        int(points[0]["timeUnixNano"]),
+    )
+    second_window = (
+        int(partial[0]["startTimeUnixNano"]),
+        int(partial[0]["timeUnixNano"]),
+    )
+    assert first_window[0] < first_window[1]
+    assert second_window[0] == first_window[1]
+    assert second_window[1] > second_window[0]
+eventually(lambda: metric_server.completed == 2)
+assert len(metric_server.received) == 2
+print("PASS opt-in OTLP batching preserves labels and contiguous windows, flushes idle partial")
+
+# Repeated identical labels aggregate in a batch while distinct labels stay separate.
+metric_server.reset()
+with tempfile.TemporaryFile() as errors, proxy(
+    {"access": {"percent": 0}},
+    routes=[{"path": "/batch-same", "policy": {}}, {"path": "/fail", "policy": {}}],
+    OTEL_EXPORTER_OTLP_ENDPOINT=metric_url,
+    OTLP_BATCH_POINTS="4", OTLP_BATCH_MS="1000",
+    stderr=errors, stdout=subprocess.DEVNULL,
+) as call:
+    for _ in range(3):
+        assert call("/batch-same")[:2] == (200, b"A")
+    assert call("/fail")[:2] == (503, b"A")
+    eventually(lambda: len(metric_server.received) == 1)
+    points = bounded_points(metric_server.received[0][1], status=None)
+    assert len(points) == 2
+    grouped = {}
+    for point in points:
+        attrs = {a["key"]: a["value"]["stringValue"] for a in point["attributes"]}
+        grouped[attrs["route"]] = (attrs["status"], point["count"], point["bucketCounts"])
+    assert grouped == {
+        "/batch-same": ("200", "3", ["3"]),
+        "/fail": ("503", "1", ["1"]),
+    }
+    assert diagnostic_bytes(errors) == b""
+eventually(lambda: metric_server.completed == 1)
+print("PASS OTLP batching aggregates identical labels and keeps distinct labels")
+
+# A delayed collector still receives the partial batch on configured shutdown drain.
+release = metric_server.reset(delay=.25)
+with tempfile.TemporaryFile() as errors, proxy(
+    {"access": {"percent": 0}},
+    routes=[{"path": f"/batch-drain-{i}", "policy": {}} for i in range(3)],
+    OTEL_EXPORTER_OTLP_ENDPOINT=metric_url,
+    OTLP_BATCH_POINTS="8", OTLP_BATCH_MS="10000",
+    EXPORT_DRAIN_MS="2000", stderr=errors, stdout=subprocess.DEVNULL,
+) as call:
+    for i in range(3):
+        assert call(f"/batch-drain-{i}")[:2] == (200, b"A")
+    time.sleep(.1)
+    assert not metric_server.received
+    assert diagnostic_bytes(errors) == b""
+    start = time.monotonic()
+assert time.monotonic() - start >= .2
+eventually(lambda: metric_server.completed == 1)
+drained = bounded_points(next(body for _, body in metric_server.received))
+assert routes(drained) == [f"/batch-drain-{i}" for i in range(3)]
+print("PASS OTLP batching flushes partial batches during configured delayed shutdown drain")
+
+# The configured drain budget also bounds a stuck batched delivery.
+release = metric_server.reset(hold=True)
+with tempfile.TemporaryFile() as errors, proxy(
+    {"access": {"percent": 0}},
+    routes=[{"path": f"/batch-hold-{i}", "policy": {}} for i in range(2)],
+    OTEL_EXPORTER_OTLP_ENDPOINT=metric_url,
+    OTLP_BATCH_POINTS="8", OTLP_BATCH_MS="10000",
+    EXPORT_DRAIN_MS="150", stderr=errors, stdout=subprocess.DEVNULL,
+) as call:
+    for i in range(2):
+        assert call(f"/batch-hold-{i}")[:2] == (200, b"A")
+    start = time.monotonic()
+assert .12 <= time.monotonic() - start < 1.5
+try:
+    points = bounded_points(metric_server.received[0][1])
+    assert routes(points) == ["/batch-hold-0", "/batch-hold-1"]
+finally:
+    release.set()
+eventually(lambda: metric_server.completed == 1)
+print("PASS OTLP batching shutdown drain waits for partial flush and respects its deadline")
+
+# Leave three points queued behind a full batch. A fourth would trigger a size flush.
+batch_routes = [{"path": f"/batch-queued-{i}", "policy": {}} for i in range(11)]
+release = metric_server.reset(hold=True)
+with tempfile.TemporaryFile() as errors, proxy(
+    {"access": {"percent": 0}},
+    routes=batch_routes,
+    OTEL_EXPORTER_OTLP_ENDPOINT=metric_url,
+    OTLP_BATCH_POINTS="4", OTLP_BATCH_MS="500",
+    MAX_EXPORTS="1", stderr=errors, stdout=subprocess.DEVNULL,
+) as call:
+    try:
+        for i in range(4):
+            assert call(f"/batch-queued-{i}")[:2] == (200, b"A")
+        eventually(lambda: len(metric_server.received) == 1)
+        for i in range(4, 8):
+            assert call(f"/batch-queued-{i}")[:2] == (200, b"A")
+        time.sleep(.05)
+        for i in range(8, 11):
+            assert call(f"/batch-queued-{i}")[:2] == (200, b"A")
+        time.sleep(.6)
+        assert diagnostic_bytes(errors) == b""
+        assert len(metric_server.received) == 1
+        released_at = time.monotonic()
+        release.set()
+        eventually(lambda: len(metric_server.received) == 3)
+        assert time.monotonic() - released_at < .3
+        eventually(lambda: metric_server.completed == 3)
+        bodies = [bounded_points(body) for _, body in metric_server.received]
+        assert [routes(points) for points in bodies] == [
+            [f"/batch-queued-{i}" for i in range(4)],
+            [f"/batch-queued-{i}" for i in range(4, 8)],
+            [f"/batch-queued-{i}" for i in range(8, 11)],
+        ]
+        windows = [
+            (int(points[0]["startTimeUnixNano"]), int(points[0]["timeUnixNano"]))
+            for points in bodies
+        ]
+        assert windows[0][0] < windows[0][1]
+        assert windows[1][0] == windows[0][1]
+        assert windows[2][0] == windows[1][1]
+        assert windows[2][1] > windows[1][1]
+    finally:
+        release.set()
+print("PASS OTLP batching flushes expired queued batches immediately on permit recovery")
+
+# Queue and per-batch bounds hold under both the global and OTLP ceilings.
+for limits in (
+    {"MAX_EXPORTS": "1", "MAX_OTLP_EXPORTS": "8"},
+    {"MAX_EXPORTS": "2", "MAX_OTLP_EXPORTS": "1"},
+):
+    release = metric_server.reset(hold=True)
+    with tempfile.TemporaryFile() as errors, proxy(
+        {"access": {"percent": 0}},
+        routes=[{"path": f"/bounded-{i}", "policy": {}} for i in range(12)],
+        OTEL_EXPORTER_OTLP_ENDPOINT=metric_url,
+        OTLP_BATCH_POINTS="2", OTLP_BATCH_MS="50",
+        EXPORT_DRAIN_MS="2000", stderr=errors,
+        stdout=subprocess.DEVNULL, **limits,
+    ) as call:
+        try:
+            for i in range(12):
+                assert call(f"/bounded-{i}")[:2] == (200, b"A")
+            eventually(lambda: len(metric_server.received) == 1)
+            time.sleep(.05)
+            diag = diagnostic_bytes(errors)
+            rejected = diag.count(b"export capacity exhausted\n")
+            assert diag == b"export capacity exhausted\n" * rejected
+            accepted = 12 - rejected
+            assert 2 <= accepted <= 6 and rejected >= 6
+            with metric_server.lock:
+                assert metric_server.peak == 1 and len(metric_server.received) == 1
+        finally:
+            release.set()
+        eventually(lambda: sum(len(bounded_points(b)) for _, b in metric_server.received) == accepted)
+        bodies = [bounded_points(body) for _, body in metric_server.received]
+        assert all(1 <= len(points) <= 2 for points in bodies)
+        assert [r for points in bodies for r in routes(points)] == [
+            f"/bounded-{i}" for i in range(accepted)
+        ]
+print("PASS OTLP batching bounds queue memory respects global and OTLP limits and reports refusal")
+
+# Failed batches are reported once without retry and release all permits.
+release = metric_server.reset(status=503)
+with tempfile.TemporaryFile() as errors, proxy(
+    {"access": {"percent": 0}},
+    routes=[{"path": f"/batch-fail-{i}", "policy": {}} for i in range(3)]
+    + [{"path": f"/batch-ok-{i}", "policy": {}} for i in range(3)],
+    OTEL_EXPORTER_OTLP_ENDPOINT=metric_url,
+    OTLP_BATCH_POINTS="3", OTLP_BATCH_MS="1000",
+    MAX_EXPORTS="2", MAX_OTLP_EXPORTS="1", stderr=errors,
+    stdout=subprocess.DEVNULL,
+) as call:
+    for i in range(3):
+        assert call(f"/batch-fail-{i}")[:2] == (200, b"A")
+    eventually(lambda: len(metric_server.received) == 1)
+    failed = bounded_points(metric_server.received[0][1])
+    assert routes(failed) == [f"/batch-fail-{i}" for i in range(3)]
+    eventually(lambda: diagnostic_bytes(errors) == b"export failed\n")
+    eventually(lambda: metric_server.completed == 1)
+    time.sleep(.1)
+    assert len(metric_server.received) == 1 and diagnostic_bytes(errors) == b"export failed\n"
+    metric_server.reset(status=200)
+    for i in range(3):
+        assert call(f"/batch-ok-{i}")[:2] == (200, b"A")
+    eventually(lambda: len(metric_server.received) == 1)
+    ok = bounded_points(metric_server.received[0][1])
+    assert routes(ok) == [f"/batch-ok-{i}" for i in range(3)]
+    eventually(lambda: metric_server.completed == 1)
+    assert diagnostic_bytes(errors) == b"export failed\n"
+print("PASS failed OTLP batches report once without retry and release permits")
+
+# A collector that accepts and disconnects releases the batch permit for the next batch.
+listener = socket.socket()
+listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+listener.bind(("127.0.0.1", 0))
+listener.listen(2)
+accepted = 0
+
+
+def disconnect_twice():
+    global accepted
+    for _ in range(2):
+        conn, _ = listener.accept()
+        accepted += 1
+        conn.settimeout(1)
+        try:
+            conn.recv(4096)
+        except OSError:
+            pass
+        conn.close()
+
+
+disconnect_thread = threading.Thread(target=disconnect_twice, daemon=True)
+disconnect_thread.start()
+disconnect_url = f"http://127.0.0.1:{listener.getsockname()[1]}"
+with tempfile.TemporaryFile() as errors, proxy(
+    {"access": {"percent": 0}},
+    OTEL_EXPORTER_OTLP_ENDPOINT=disconnect_url,
+    OTLP_BATCH_POINTS="2", OTLP_BATCH_MS="1000",
+    MAX_EXPORTS="1", MAX_OTLP_EXPORTS="1", stderr=errors,
+    stdout=subprocess.DEVNULL,
+) as call:
+    for i in range(2):
+        for j in range(2):
+            assert call(f"/batch-disc-{i}-{j}")[:2] == (200, b"A")
+        eventually(lambda: diagnostic_bytes(errors) == b"export failed\n" * (i + 1))
+disconnect_thread.join(2)
+listener.close()
+assert accepted == 2
+print("PASS disconnected OTLP batch collector releases permit without retry")
+
 metric_server.shutdown()
 metric_server.server_close()
 

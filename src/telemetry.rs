@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use std::io::Write;
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::{Notify, OwnedSemaphorePermit, mpsc};
 
 #[derive(Default)]
 struct Fields(Option<std::collections::BTreeMap<String, String>>);
@@ -83,6 +84,310 @@ enum Payload {
     LargeCapture(Box<dyn FnOnce() -> Value + Send>),
 }
 
+type Permits = (OwnedSemaphorePermit, Option<OwnedSemaphorePermit>);
+
+fn try_admit(slots: &Arc<Semaphore>, sublimit: Option<&Arc<Semaphore>>) -> Option<Permits> {
+    let sink_slot = match sublimit {
+        Some(limit) => Some(limit.clone().try_acquire_owned().ok()?),
+        None => None,
+    };
+    let slot = slots.clone().try_acquire_owned().ok()?;
+    Some((slot, sink_slot))
+}
+
+// Only the batch worker may wait. Take the OTLP sublimit first so a waiting
+// batch never holds a global exhaust slot while the sink is full.
+async fn admit(slots: &Arc<Semaphore>, sublimit: Option<&Arc<Semaphore>>) -> Permits {
+    let sink_slot = match sublimit {
+        Some(limit) => Some(limit.clone().acquire_owned().await.unwrap()),
+        None => None,
+    };
+    let slot = slots.clone().acquire_owned().await.unwrap();
+    (slot, sink_slot)
+}
+
+fn spawn_delivery(
+    client: Client,
+    url: Url,
+    payload: Payload,
+    permits: Permits,
+    connections: Arc<Semaphore>,
+    stop_reading: Arc<Notify>,
+    stderr: Option<SyncSender<&'static str>>,
+) {
+    tokio::spawn(async move {
+        let (request, permits) = match payload {
+            Payload::Ready(data) => (client.post(url).json(&data), permits),
+            Payload::LargeCapture(encode) => {
+                // Keep admission with the work even if this task is cancelled.
+                let prepare = move || (client.post(url).json(&encode()), permits);
+                match tokio::task::spawn_blocking(prepare).await {
+                    Ok(prepared) => prepared,
+                    Err(_) => {
+                        diagnostic(stderr.as_ref(), "export failed\n");
+                        return;
+                    }
+                }
+            }
+        };
+        // Acknowledgements may borrow idle capacity, but a new delivery
+        // takes priority. Keep the connection permit until the body drops.
+        let _connection = match connections.try_acquire() {
+            Ok(permit) => permit,
+            Err(_) => {
+                stop_reading.notify_waiters();
+                connections.acquire().await.unwrap()
+            }
+        };
+        let Ok(mut response) = request.send().await else {
+            diagnostic(stderr.as_ref(), "export failed\n");
+            return;
+        };
+        if !response.status().is_success() {
+            diagnostic(stderr.as_ref(), "export failed\n");
+            return;
+        }
+        const ACK_LIMIT: u64 = 4096;
+        let reusable = match response.content_length() {
+            Some(length) => (1..=ACK_LIMIT).contains(&length),
+            None => {
+                response.version() == reqwest::Version::HTTP_11
+                    && response
+                        .headers()
+                        .get(reqwest::header::TRANSFER_ENCODING)
+                        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"chunked"))
+            }
+        };
+        if reusable {
+            // Register before releasing admission so a replacement POST
+            // cannot miss this read. Share one deadline across all chunks.
+            let cancelled = stop_reading.notified();
+            let deadline = tokio::time::sleep(Duration::from_millis(50));
+            tokio::pin!(cancelled, deadline);
+            drop(permits);
+            let mut remaining = ACK_LIMIT;
+            while remaining > 0 {
+                tokio::select! {
+                    biased;
+                    _ = &mut cancelled => break,
+                    _ = &mut deadline => break,
+                    chunk = response.chunk() => match chunk {
+                        Ok(Some(bytes)) => remaining = remaining.saturating_sub(bytes.len() as u64),
+                        _ => break,
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn metric_payload(points: Vec<Value>) -> Value {
+    json!({"resourceMetrics":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"switchyard-proxy"}}]},"scopeMetrics":[{"metrics":[{"name":"switchyard.upstream.duration","unit":"ms","histogram":{"aggregationTemporality":1,"dataPoints":points}}]}]}]})
+}
+
+struct QueuedPoint {
+    at: tokio::time::Instant,
+    attributes: Vec<Value>,
+    sum: f64,
+}
+
+fn aggregate_points(observations: Vec<QueuedPoint>, start_ns: u128, end_ns: u128) -> Vec<Value> {
+    // metric_attributes emits a fixed key order. Borrow those labels for
+    // lookup and keep the output in first-observation order.
+    let mut indices = std::collections::HashMap::new();
+    let mut groups: Vec<(&[Value], u64, f64)> = Vec::new();
+    for observation in &observations {
+        let attributes = observation.attributes.as_slice();
+        // A single busy route often fills the entire batch.
+        if let Some((_, count, sum)) = groups.first_mut().filter(|g| g.0 == attributes) {
+            *count += 1;
+            *sum += observation.sum;
+            continue;
+        }
+        let index = *indices.entry(attributes).or_insert_with(|| {
+            groups.push((attributes, 0, 0.0));
+            groups.len() - 1
+        });
+        let (_, count, sum) = &mut groups[index];
+        *count += 1;
+        *sum += observation.sum;
+    }
+    groups
+        .into_iter()
+        .map(|(attributes, count, sum)| {
+            json!({
+                "attributes": attributes,
+                "timeUnixNano": end_ns.to_string(),
+                "startTimeUnixNano": start_ns.to_string(),
+                "count": count.to_string(),
+                "sum": sum,
+                "bucketCounts": [count.to_string()],
+            })
+        })
+        .collect()
+}
+
+struct MetricsBatcher {
+    sender: std::sync::Mutex<Option<mpsc::Sender<QueuedPoint>>>,
+    worker: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl MetricsBatcher {
+    #[allow(clippy::too_many_arguments)]
+    fn spawn(
+        url: Url,
+        max_points: usize,
+        delay: Duration,
+        client: Client,
+        slots: Arc<Semaphore>,
+        metrics_slots: Option<Arc<Semaphore>>,
+        connections: Arc<Semaphore>,
+        stop_reading: Arc<Notify>,
+        stderr: Option<SyncSender<&'static str>>,
+    ) -> Self {
+        let (sender, receiver) = mpsc::channel(max_points);
+        let started = std::time::Instant::now();
+        let window_origin_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let worker = tokio::spawn(
+            MetricsWorker {
+                receiver,
+                url,
+                max_points,
+                delay,
+                client,
+                slots,
+                metrics_slots,
+                connections,
+                stop_reading,
+                stderr,
+                started,
+                window_origin_ns,
+                window_start_ns: window_origin_ns,
+            }
+            .run(),
+        );
+        Self {
+            sender: std::sync::Mutex::new(Some(sender)),
+            worker: std::sync::Mutex::new(Some(worker)),
+        }
+    }
+
+    fn reserve(&self) -> Option<mpsc::OwnedPermit<QueuedPoint>> {
+        let sender = self.sender.lock().unwrap().as_ref()?.clone();
+        sender.try_reserve_owned().ok()
+    }
+
+    fn stop(&self) -> Option<tokio::task::JoinHandle<()>> {
+        self.sender.lock().unwrap().take();
+        self.worker.lock().unwrap().take()
+    }
+}
+
+struct MetricsWorker {
+    receiver: mpsc::Receiver<QueuedPoint>,
+    url: Url,
+    max_points: usize,
+    delay: Duration,
+    client: Client,
+    slots: Arc<Semaphore>,
+    metrics_slots: Option<Arc<Semaphore>>,
+    connections: Arc<Semaphore>,
+    stop_reading: Arc<Notify>,
+    stderr: Option<SyncSender<&'static str>>,
+    started: std::time::Instant,
+    window_origin_ns: u128,
+    window_start_ns: u128,
+}
+
+impl MetricsWorker {
+    fn flush_window(&mut self) -> (u128, u128) {
+        let start_ns = self.window_start_ns;
+        let now_ns = self
+            .window_origin_ns
+            .saturating_add(self.started.elapsed().as_nanos());
+        let end_ns = now_ns.max(start_ns.saturating_add(1));
+        self.window_start_ns = end_ns;
+        (start_ns, end_ns)
+    }
+
+    async fn run(mut self) {
+        let mut batch = Vec::with_capacity(self.max_points);
+        let mut deadline: Option<tokio::time::Instant> = None;
+        loop {
+            if !batch.is_empty()
+                && (batch.len() >= self.max_points
+                    || deadline.is_some_and(|expires| expires <= tokio::time::Instant::now()))
+            {
+                while batch.len() < self.max_points {
+                    match self.receiver.try_recv() {
+                        Ok(queued) => batch.push(queued),
+                        Err(_) => break,
+                    }
+                }
+                self.flush(&mut batch).await;
+                deadline = None;
+                continue;
+            }
+            let item = match deadline {
+                Some(expires) => {
+                    tokio::select! {
+                        biased;
+                        _ = tokio::time::sleep_until(expires) => {
+                            self.flush(&mut batch).await;
+                            deadline = None;
+                            continue;
+                        }
+                        item = self.receiver.recv() => item,
+                    }
+                }
+                None => self.receiver.recv().await,
+            };
+            let Some(queued) = item else {
+                self.flush(&mut batch).await;
+                break;
+            };
+            let point_deadline = queued.at + self.delay;
+            deadline = Some(match deadline {
+                Some(expires) => expires.min(point_deadline),
+                None => point_deadline,
+            });
+            batch.push(queued);
+        }
+    }
+
+    async fn flush(&mut self, batch: &mut Vec<QueuedPoint>) {
+        if batch.is_empty() {
+            return;
+        }
+        let permits = admit(&self.slots, self.metrics_slots.as_ref()).await;
+        let (start_ns, end_ns) = self.flush_window();
+        let points = aggregate_points(std::mem::take(batch), start_ns, end_ns);
+        let payload = metric_payload(points);
+        spawn_delivery(
+            self.client.clone(),
+            self.url.clone(),
+            Payload::Ready(payload),
+            permits,
+            self.connections.clone(),
+            self.stop_reading.clone(),
+            self.stderr.clone(),
+        );
+    }
+}
+
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(worker) = self.0.take() {
+            worker.abort();
+        }
+    }
+}
+
 pub struct Export {
     writers: Option<Writers>,
     hop: String,
@@ -99,24 +404,61 @@ pub struct Export {
     metrics_slots: Option<Arc<Semaphore>>,
     connections: Arc<Semaphore>,
     stop_reading: Arc<tokio::sync::Notify>,
+    metrics_batcher: Option<Arc<MetricsBatcher>>,
 }
 
 fn endpoint(key: &str) -> Option<Url> {
     env::var_os(key).map(|_| url(key))
 }
 
-fn sublimit(key: &str) -> Option<Arc<Semaphore>> {
+fn positive_env(key: &str) -> Option<std::num::NonZeroUsize> {
     env::var(key).ok().map(|raw| {
-        let limit = raw
-            .parse::<std::num::NonZeroUsize>()
-            .unwrap_or_else(|_| panic!("{key} must be a positive integer"));
-        Arc::new(Semaphore::new(limit.get()))
+        raw.parse::<std::num::NonZeroUsize>()
+            .unwrap_or_else(|_| panic!("{key} must be a positive integer"))
     })
+}
+
+fn sublimit(key: &str) -> Option<Arc<Semaphore>> {
+    positive_env(key).map(|limit| Arc::new(Semaphore::new(limit.get())))
 }
 
 impl Export {
     pub fn new(writers: Option<Writers>) -> Self {
         let limit = number("MAX_EXPORTS", 32);
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let metrics = endpoint("OTEL_EXPORTER_OTLP_ENDPOINT").map(|u| {
+            Url::parse(&format!("{}/v1/metrics", u.as_str().trim_end_matches('/'))).unwrap()
+        });
+        let slots = Arc::new(Semaphore::new(limit));
+        let metrics_slots = sublimit("MAX_OTLP_EXPORTS");
+        let connections = Arc::new(Semaphore::new(limit));
+        let stop_reading = Arc::new(Notify::new());
+        let batch_points = positive_env("OTLP_BATCH_POINTS");
+        let batch_delay = env::var("OTLP_BATCH_MS")
+            .map(|value| timeout_ms("OTLP_BATCH_MS", &value))
+            .unwrap_or(Duration::from_millis(50));
+        let stderr = writers.as_ref().map(|w| w.stderr.clone());
+        // Plain unit tests construct Export outside a runtime.
+        let has_runtime = tokio::runtime::Handle::try_current().is_ok();
+        let metrics_batcher = match (metrics.as_ref(), batch_points, has_runtime) {
+            (Some(url), Some(max_points), true) => Some(Arc::new(MetricsBatcher::spawn(
+                url.clone(),
+                max_points.get(),
+                batch_delay,
+                client.clone(),
+                slots.clone(),
+                metrics_slots.clone(),
+                connections.clone(),
+                stop_reading.clone(),
+                stderr,
+            ))),
+            _ => None,
+        };
         Self {
             writers,
             hop: setting("PROXY_NAME", "edge"),
@@ -150,23 +492,17 @@ impl Export {
                     "response_base64",
                 ],
             )),
-            client: Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(3))
-                .build()
-                .unwrap(),
-            metrics: endpoint("OTEL_EXPORTER_OTLP_ENDPOINT").map(|u| {
-                Url::parse(&format!("{}/v1/metrics", u.as_str().trim_end_matches('/'))).unwrap()
-            }),
+            client,
+            metrics,
             logs: endpoint("FLUENT_BIT_URL"),
             capture: endpoint("CAPTURE_URL"),
-            slots: Arc::new(Semaphore::new(limit)),
-            metrics_slots: sublimit("MAX_OTLP_EXPORTS"),
+            slots,
+            metrics_slots,
             capture_slots: sublimit("MAX_CAPTURE_EXPORTS"),
             log_slots: sublimit("MAX_LOG_EXPORTS"),
-            connections: Arc::new(Semaphore::new(limit)),
-            stop_reading: Arc::default(),
+            connections,
+            stop_reading,
+            metrics_batcher,
         }
     }
 
@@ -174,9 +510,17 @@ impl Export {
     // semaphore so the drain cannot keep App or the log writers alive.
     pub fn shutdown_drain(&self) -> impl Future<Output = ()> + use<> {
         let slots = self.slots.clone();
+        let batcher = self.metrics_batcher.clone();
         let limit = u32::try_from(slots.available_permits())
             .expect("MAX_EXPORTS must fit in u32 for shutdown drain");
         async move {
+            if let Some(batcher) = batcher {
+                let mut worker = AbortOnDrop(batcher.stop());
+                if let Some(handle) = worker.0.as_mut() {
+                    let _ = handle.await;
+                }
+                worker.0 = None;
+            }
             // Tokio queues this acquisition ahead of new try_acquire calls.
             let _ = slots.acquire_many(limit).await;
         }
@@ -200,85 +544,21 @@ impl Export {
     ) {
         let Some(url) = target.clone() else { return };
         let stderr = self.writers.as_ref().map(|w| &w.stderr);
-        let Ok(sink_slot) = sublimit
-            .map(|slots| slots.clone().try_acquire_owned())
-            .transpose()
-        else {
-            diagnostic(stderr, "export capacity exhausted\n");
-            return;
-        };
-        let Ok(slot) = self.slots.clone().try_acquire_owned() else {
+        let Some(permits) = try_admit(&self.slots, sublimit) else {
             diagnostic(stderr, "export capacity exhausted\n");
             return;
         };
         let stderr = stderr.cloned();
         let payload = build();
-        let client = self.client.clone();
-        let connections = self.connections.clone();
-        let stop_reading = self.stop_reading.clone();
-        tokio::spawn(async move {
-            let (request, slot, sink_slot) = match payload {
-                Payload::Ready(data) => (client.post(url).json(&data), slot, sink_slot),
-                Payload::LargeCapture(encode) => {
-                    // Keep admission with the work even if this task is cancelled.
-                    let prepare = move || (client.post(url).json(&encode()), slot, sink_slot);
-                    let Ok(prepared) = tokio::task::spawn_blocking(prepare).await else {
-                        diagnostic(stderr.as_ref(), "export failed\n");
-                        return;
-                    };
-                    prepared
-                }
-            };
-            // Acknowledgements may borrow idle capacity, but a new delivery
-            // takes priority. Keep the connection permit until the body drops.
-            let _connection = match connections.try_acquire() {
-                Ok(permit) => permit,
-                Err(_) => {
-                    stop_reading.notify_waiters();
-                    connections.acquire().await.unwrap()
-                }
-            };
-            let Ok(mut response) = request.send().await else {
-                diagnostic(stderr.as_ref(), "export failed\n");
-                return;
-            };
-            if !response.status().is_success() {
-                diagnostic(stderr.as_ref(), "export failed\n");
-                return;
-            }
-            const ACK_LIMIT: u64 = 4096;
-            let reusable = match response.content_length() {
-                Some(length) => (1..=ACK_LIMIT).contains(&length),
-                None => {
-                    response.version() == reqwest::Version::HTTP_11
-                        && response
-                            .headers()
-                            .get(reqwest::header::TRANSFER_ENCODING)
-                            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"chunked"))
-                }
-            };
-            if reusable {
-                // Register before releasing admission so a replacement POST
-                // cannot miss this read. Share one deadline across all chunks.
-                let cancelled = stop_reading.notified();
-                let deadline = tokio::time::sleep(Duration::from_millis(50));
-                tokio::pin!(cancelled, deadline);
-                drop(slot);
-                drop(sink_slot);
-                let mut remaining = ACK_LIMIT;
-                while remaining > 0 {
-                    tokio::select! {
-                        biased;
-                        _ = &mut cancelled => break,
-                        _ = &mut deadline => break,
-                        chunk = response.chunk() => match chunk {
-                            Ok(Some(bytes)) => remaining = remaining.saturating_sub(bytes.len() as u64),
-                            _ => break,
-                        }
-                    }
-                }
-            }
-        });
+        spawn_delivery(
+            self.client.clone(),
+            url,
+            payload,
+            permits,
+            self.connections.clone(),
+            self.stop_reading.clone(),
+            stderr,
+        );
     }
 
     pub fn observe(
@@ -306,24 +586,61 @@ impl Export {
         if self.metrics.is_none() {
             return;
         }
+        if let Some(batcher) = &self.metrics_batcher {
+            let stderr = self.writers.as_ref().map(|w| &w.stderr);
+            let Some(permit) = batcher.reserve() else {
+                diagnostic(stderr, "export capacity exhausted\n");
+                return;
+            };
+            let attributes = self.metric_attributes(route, service, shadow, status);
+            let at = tokio::time::Instant::now();
+            drop(permit.send(QueuedPoint {
+                at,
+                attributes,
+                sum: ms,
+            }));
+            return;
+        }
         self.post_metrics(&self.metrics, || {
-            let attrs: Vec<_> = [
-                ("hop", self.hop.clone()),
-                ("route", route.to_owned()),
-                ("upstream", service.into()),
-                ("shadow", shadow.to_string()),
-                ("status", status.to_string()),
-            ]
-            .into_iter()
-            .map(|(k, v)| json!({"key":k,"value":{"stringValue":v}}))
-            .collect();
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
-            let point = json!({"attributes":attrs,"timeUnixNano":now.to_string(),"startTimeUnixNano":now.saturating_sub(start.elapsed().as_nanos()).to_string(),"count":"1","sum":ms,"bucketCounts":["1"]});
-            json!({"resourceMetrics":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"switchyard-proxy"}}]},"scopeMetrics":[{"metrics":[{"name":"switchyard.upstream.duration","unit":"ms","histogram":{"aggregationTemporality":1,"dataPoints":[point]}}]}]}]})
+            let point = self.metric_point(route, service, shadow, status, start, ms);
+            metric_payload(vec![point])
         });
+    }
+
+    fn metric_attributes(
+        &self,
+        route: &str,
+        service: &str,
+        shadow: bool,
+        status: u16,
+    ) -> Vec<Value> {
+        [
+            ("hop", self.hop.clone()),
+            ("route", route.to_owned()),
+            ("upstream", service.to_owned()),
+            ("shadow", shadow.to_string()),
+            ("status", status.to_string()),
+        ]
+        .into_iter()
+        .map(|(k, v)| json!({"key":k,"value":{"stringValue":v}}))
+        .collect()
+    }
+
+    fn metric_point(
+        &self,
+        route: &str,
+        service: &str,
+        shadow: bool,
+        status: u16,
+        start: std::time::Instant,
+        ms: f64,
+    ) -> Value {
+        let attrs = self.metric_attributes(route, service, shadow, status);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        json!({"attributes":attrs,"timeUnixNano":now.to_string(),"startTimeUnixNano":now.saturating_sub(start.elapsed().as_nanos()).to_string(),"count":"1","sum":ms,"bucketCounts":["1"]})
     }
 }
 
@@ -497,6 +814,106 @@ mod tests {
         assert_eq!(
             export.metrics_slots.as_ref().unwrap().available_permits(),
             2
+        );
+    }
+
+    #[test]
+    fn explicit_release_frees_global_and_sublimit_permits_immediately() {
+        let slots = Arc::new(Semaphore::new(1));
+        let sink = Arc::new(Semaphore::new(1));
+        let permits = try_admit(&slots, Some(&sink)).unwrap();
+        assert_eq!(slots.available_permits(), 0);
+        assert_eq!(sink.available_permits(), 0);
+        drop(permits);
+        assert_eq!(slots.available_permits(), 1);
+        assert_eq!(sink.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn waiting_batch_admission_takes_sublimit_before_global_slot() {
+        let slots = Arc::new(Semaphore::new(1));
+        let sink = Arc::new(Semaphore::new(1));
+        let held = sink.clone().try_acquire_owned().unwrap();
+        let waiter = {
+            let slots = slots.clone();
+            let sink = sink.clone();
+            tokio::spawn(async move { admit(&slots, Some(&sink)).await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(slots.available_permits(), 1);
+        drop(held);
+        let (slot, sink_slot) = waiter.await.unwrap();
+        assert_eq!(slots.available_permits(), 0);
+        assert!(sink_slot.is_some());
+        drop((slot, sink_slot));
+        assert_eq!(slots.available_permits(), 1);
+        assert_eq!(sink.available_permits(), 1);
+    }
+
+    #[test]
+    fn batch_aggregates_identical_attributes_and_keeps_distinct_labels() {
+        let export = Export::new(None);
+        let at = tokio::time::Instant::now();
+        let first = export.metric_attributes("/a", "A", false, 200);
+        let second = export.metric_attributes("/b", "A", false, 200);
+        let points = aggregate_points(
+            vec![
+                QueuedPoint {
+                    at,
+                    attributes: first.clone(),
+                    sum: 1.25,
+                },
+                QueuedPoint {
+                    at,
+                    attributes: second.clone(),
+                    sum: 2.5,
+                },
+                QueuedPoint {
+                    at,
+                    attributes: first.clone(),
+                    sum: 3.5,
+                },
+                QueuedPoint {
+                    at,
+                    attributes: second.clone(),
+                    sum: 0.5,
+                },
+            ],
+            100,
+            200,
+        );
+        assert_eq!(points.len(), 2);
+        assert_eq!(points[0]["attributes"], json!(first));
+        assert_eq!(points[0]["startTimeUnixNano"], "100");
+        assert_eq!(points[0]["timeUnixNano"], "200");
+        assert_eq!(points[0]["count"], "2");
+        assert_eq!(points[0]["sum"], 4.75);
+        assert_eq!(points[0]["bucketCounts"], json!(["2"]));
+        assert_eq!(points[1]["attributes"], json!(second));
+        assert_eq!(points[1]["startTimeUnixNano"], "100");
+        assert_eq!(points[1]["timeUnixNano"], "200");
+        assert_eq!(points[1]["count"], "2");
+        assert_eq!(points[1]["sum"], 3.0);
+        assert_eq!(points[1]["bucketCounts"], json!(["2"]));
+    }
+
+    #[test]
+    fn metric_payload_preserves_each_point_in_one_scope() {
+        let export = Export::new(None);
+        let start = std::time::Instant::now();
+        let first = export.metric_point("/a", "A", false, 200, start, 1.5);
+        let second = export.metric_point("/b", "B", true, 503, start, 2.5);
+        let payload = metric_payload(vec![first.clone(), second.clone()]);
+        assert_eq!(payload["resourceMetrics"].as_array().unwrap().len(), 1);
+        let scope = &payload["resourceMetrics"][0]["scopeMetrics"];
+        assert_eq!(scope.as_array().unwrap().len(), 1);
+        let metric = &scope[0]["metrics"][0];
+        assert_eq!(metric["name"], "switchyard.upstream.duration");
+        assert_eq!(metric["unit"], "ms");
+        assert_eq!(metric["histogram"]["aggregationTemporality"], 1);
+        assert_eq!(
+            metric["histogram"]["dataPoints"].as_array().unwrap(),
+            &[first, second]
         );
     }
 
