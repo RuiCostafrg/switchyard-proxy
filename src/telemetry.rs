@@ -185,8 +185,42 @@ fn metric_payload(points: Vec<Value>) -> Value {
     json!({"resourceMetrics":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"switchyard-proxy"}}]},"scopeMetrics":[{"metrics":[{"name":"switchyard.upstream.duration","unit":"ms","histogram":{"aggregationTemporality":1,"dataPoints":points}}]}]}]})
 }
 
+struct QueuedPoint {
+    at: tokio::time::Instant,
+    attributes: Vec<Value>,
+    sum: f64,
+}
+
+fn aggregate_points(observations: Vec<QueuedPoint>, start_ns: u128, end_ns: u128) -> Vec<Value> {
+    let mut groups: Vec<(Vec<Value>, u64, f64)> = Vec::new();
+    for observation in observations {
+        if let Some((_, count, sum)) = groups
+            .iter_mut()
+            .find(|(attributes, _, _)| *attributes == observation.attributes)
+        {
+            *count += 1;
+            *sum += observation.sum;
+        } else {
+            groups.push((observation.attributes, 1, observation.sum));
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(attributes, count, sum)| {
+            json!({
+                "attributes": attributes,
+                "timeUnixNano": end_ns.to_string(),
+                "startTimeUnixNano": start_ns.to_string(),
+                "count": count.to_string(),
+                "sum": sum,
+                "bucketCounts": [count.to_string()],
+            })
+        })
+        .collect()
+}
+
 struct MetricsBatcher {
-    sender: std::sync::Mutex<Option<mpsc::Sender<Value>>>,
+    sender: std::sync::Mutex<Option<mpsc::Sender<QueuedPoint>>>,
     worker: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -204,6 +238,11 @@ impl MetricsBatcher {
         stderr: Option<SyncSender<&'static str>>,
     ) -> Self {
         let (sender, receiver) = mpsc::channel(max_points);
+        let started = std::time::Instant::now();
+        let window_origin_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
         let worker = tokio::spawn(
             MetricsWorker {
                 receiver,
@@ -216,6 +255,9 @@ impl MetricsBatcher {
                 connections,
                 stop_reading,
                 stderr,
+                started,
+                window_origin_ns,
+                window_start_ns: window_origin_ns,
             }
             .run(),
         );
@@ -225,7 +267,7 @@ impl MetricsBatcher {
         }
     }
 
-    fn reserve(&self) -> Option<mpsc::OwnedPermit<Value>> {
+    fn reserve(&self) -> Option<mpsc::OwnedPermit<QueuedPoint>> {
         let sender = self.sender.lock().unwrap().as_ref()?.clone();
         sender.try_reserve_owned().ok()
     }
@@ -237,7 +279,7 @@ impl MetricsBatcher {
 }
 
 struct MetricsWorker {
-    receiver: mpsc::Receiver<Value>,
+    receiver: mpsc::Receiver<QueuedPoint>,
     url: Url,
     max_points: usize,
     delay: Duration,
@@ -247,13 +289,40 @@ struct MetricsWorker {
     connections: Arc<Semaphore>,
     stop_reading: Arc<Notify>,
     stderr: Option<SyncSender<&'static str>>,
+    started: std::time::Instant,
+    window_origin_ns: u128,
+    window_start_ns: u128,
 }
 
 impl MetricsWorker {
+    fn flush_window(&mut self) -> (u128, u128) {
+        let start_ns = self.window_start_ns;
+        let now_ns = self
+            .window_origin_ns
+            .saturating_add(self.started.elapsed().as_nanos());
+        let end_ns = now_ns.max(start_ns.saturating_add(1));
+        self.window_start_ns = end_ns;
+        (start_ns, end_ns)
+    }
+
     async fn run(mut self) {
         let mut batch = Vec::with_capacity(self.max_points);
-        let mut deadline = None;
+        let mut deadline: Option<tokio::time::Instant> = None;
         loop {
+            if !batch.is_empty()
+                && (batch.len() >= self.max_points
+                    || deadline.is_some_and(|expires| expires <= tokio::time::Instant::now()))
+            {
+                while batch.len() < self.max_points {
+                    match self.receiver.try_recv() {
+                        Ok(queued) => batch.push(queued),
+                        Err(_) => break,
+                    }
+                }
+                self.flush(&mut batch).await;
+                deadline = None;
+                continue;
+            }
             let item = match deadline {
                 Some(expires) => {
                     tokio::select! {
@@ -268,27 +337,27 @@ impl MetricsWorker {
                 }
                 None => self.receiver.recv().await,
             };
-            let Some(point) = item else {
+            let Some(queued) = item else {
                 self.flush(&mut batch).await;
                 break;
             };
-            if batch.is_empty() {
-                deadline = Some(tokio::time::Instant::now() + self.delay);
-            }
-            batch.push(point);
-            if batch.len() >= self.max_points {
-                self.flush(&mut batch).await;
-                deadline = None;
-            }
+            let point_deadline = queued.at + self.delay;
+            deadline = Some(match deadline {
+                Some(expires) => expires.min(point_deadline),
+                None => point_deadline,
+            });
+            batch.push(queued);
         }
     }
 
-    async fn flush(&self, batch: &mut Vec<Value>) {
+    async fn flush(&mut self, batch: &mut Vec<QueuedPoint>) {
         if batch.is_empty() {
             return;
         }
         let permits = admit(&self.slots, self.metrics_slots.as_ref()).await;
-        let payload = metric_payload(std::mem::take(batch));
+        let (start_ns, end_ns) = self.flush_window();
+        let points = aggregate_points(std::mem::take(batch), start_ns, end_ns);
+        let payload = metric_payload(points);
         spawn_delivery(
             self.client.clone(),
             self.url.clone(),
@@ -366,8 +435,10 @@ impl Export {
             .map(|value| timeout_ms("OTLP_BATCH_MS", &value))
             .unwrap_or(Duration::from_millis(50));
         let stderr = writers.as_ref().map(|w| w.stderr.clone());
-        let metrics_batcher = match (metrics.as_ref(), batch_points) {
-            (Some(url), Some(max_points)) => Some(Arc::new(MetricsBatcher::spawn(
+        // Plain unit tests construct Export outside a runtime.
+        let has_runtime = tokio::runtime::Handle::try_current().is_ok();
+        let metrics_batcher = match (metrics.as_ref(), batch_points, has_runtime) {
+            (Some(url), Some(max_points), true) => Some(Arc::new(MetricsBatcher::spawn(
                 url.clone(),
                 max_points.get(),
                 batch_delay,
@@ -513,14 +584,38 @@ impl Export {
                 diagnostic(stderr, "export capacity exhausted\n");
                 return;
             };
-            let point = self.metric_point(route, service, shadow, status, start, ms);
-            drop(permit.send(point));
+            let attributes = self.metric_attributes(route, service, shadow, status);
+            let at = tokio::time::Instant::now();
+            drop(permit.send(QueuedPoint {
+                at,
+                attributes,
+                sum: ms,
+            }));
             return;
         }
         self.post_metrics(&self.metrics, || {
             let point = self.metric_point(route, service, shadow, status, start, ms);
             metric_payload(vec![point])
         });
+    }
+
+    fn metric_attributes(
+        &self,
+        route: &str,
+        service: &str,
+        shadow: bool,
+        status: u16,
+    ) -> Vec<Value> {
+        [
+            ("hop", self.hop.clone()),
+            ("route", route.to_owned()),
+            ("upstream", service.to_owned()),
+            ("shadow", shadow.to_string()),
+            ("status", status.to_string()),
+        ]
+        .into_iter()
+        .map(|(k, v)| json!({"key":k,"value":{"stringValue":v}}))
+        .collect()
     }
 
     fn metric_point(
@@ -532,16 +627,7 @@ impl Export {
         start: std::time::Instant,
         ms: f64,
     ) -> Value {
-        let attrs: Vec<_> = [
-            ("hop", self.hop.clone()),
-            ("route", route.to_owned()),
-            ("upstream", service.to_owned()),
-            ("shadow", shadow.to_string()),
-            ("status", status.to_string()),
-        ]
-        .into_iter()
-        .map(|(k, v)| json!({"key":k,"value":{"stringValue":v}}))
-        .collect();
+        let attrs = self.metric_attributes(route, service, shadow, status);
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -754,6 +840,48 @@ mod tests {
         drop((slot, sink_slot));
         assert_eq!(slots.available_permits(), 1);
         assert_eq!(sink.available_permits(), 1);
+    }
+
+    #[test]
+    fn batch_aggregates_identical_attributes_and_keeps_distinct_labels() {
+        let export = Export::new(None);
+        let at = tokio::time::Instant::now();
+        let first = export.metric_attributes("/a", "A", false, 200);
+        let second = export.metric_attributes("/b", "A", false, 200);
+        let points = aggregate_points(
+            vec![
+                QueuedPoint {
+                    at,
+                    attributes: first.clone(),
+                    sum: 1.25,
+                },
+                QueuedPoint {
+                    at,
+                    attributes: second.clone(),
+                    sum: 2.5,
+                },
+                QueuedPoint {
+                    at,
+                    attributes: first.clone(),
+                    sum: 3.5,
+                },
+            ],
+            100,
+            200,
+        );
+        assert_eq!(points.len(), 2);
+        assert_eq!(points[0]["attributes"], json!(first));
+        assert_eq!(points[0]["startTimeUnixNano"], "100");
+        assert_eq!(points[0]["timeUnixNano"], "200");
+        assert_eq!(points[0]["count"], "2");
+        assert_eq!(points[0]["sum"], 4.75);
+        assert_eq!(points[0]["bucketCounts"], json!(["2"]));
+        assert_eq!(points[1]["attributes"], json!(second));
+        assert_eq!(points[1]["startTimeUnixNano"], "100");
+        assert_eq!(points[1]["timeUnixNano"], "200");
+        assert_eq!(points[1]["count"], "1");
+        assert_eq!(points[1]["sum"], 2.5);
+        assert_eq!(points[1]["bucketCounts"], json!(["1"]));
     }
 
     #[test]

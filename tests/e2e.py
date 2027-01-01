@@ -954,7 +954,7 @@ with tempfile.TemporaryFile() as errors, proxy(
 print("PASS OTLP sublimit permit released after timeout")
 
 
-def bounded_points(body):
+def bounded_points(body, status="200"):
     payload = json.loads(body)
     assert list(payload) == ["resourceMetrics"]
     resources = payload["resourceMetrics"]
@@ -968,15 +968,24 @@ def bounded_points(body):
     assert metric["name"] == "switchyard.upstream.duration" and metric["unit"] == "ms"
     assert metric["histogram"]["aggregationTemporality"] == 1
     points = metric["histogram"]["dataPoints"]
+    assert points
     now = time.time_ns()
+    windows = set()
     for point in points:
         attrs = {a["key"]: a["value"]["stringValue"] for a in point["attributes"]}
         assert set(attrs) == {"hop", "route", "upstream", "shadow", "status"}
         assert attrs["hop"] == "edge" and attrs["upstream"] == "A" and attrs["shadow"] == "false"
-        assert attrs["status"] == "200"
-        assert point["count"] == "1" and point["bucketCounts"] == ["1"]
+        if status is not None:
+            assert attrs["status"] == status
+        count = int(point["count"])
+        assert count >= 1 and point["count"] == str(count)
+        assert point["bucketCounts"] == [str(count)]
         assert isinstance(point["sum"], (int, float)) and point["sum"] >= 0
-        assert 0 < int(point["startTimeUnixNano"]) <= int(point["timeUnixNano"]) <= now
+        start = int(point["startTimeUnixNano"])
+        end = int(point["timeUnixNano"])
+        assert 0 < start <= end <= now
+        windows.add((start, end))
+    assert len(windows) == 1
     return points
 
 
@@ -984,7 +993,7 @@ def routes(points):
     return [{a["key"]: a["value"]["stringValue"] for a in p["attributes"]}["route"] for p in points]
 
 
-# Full batches and idle partial flushes preserve every point without aggregation.
+# Full batches and idle partial flushes preserve labels and contiguous delta windows.
 metric_server.reset()
 with tempfile.TemporaryFile() as errors, proxy(
     {"access": {"percent": 0}},
@@ -1008,8 +1017,45 @@ with tempfile.TemporaryFile() as errors, proxy(
     partial = bounded_points(metric_server.received[1][1])
     assert len(partial) == 1 and routes(partial) == ["/batch-idle"]
     assert diagnostic_bytes(errors) == b""
+    first_window = (
+        int(points[0]["startTimeUnixNano"]),
+        int(points[0]["timeUnixNano"]),
+    )
+    second_window = (
+        int(partial[0]["startTimeUnixNano"]),
+        int(partial[0]["timeUnixNano"]),
+    )
+    assert first_window[0] < first_window[1]
+    assert second_window[0] == first_window[1]
+    assert second_window[1] > second_window[0]
 assert len(metric_server.received) == 2
-print("PASS opt-in OTLP batching preserves points labels timestamps and idle partial flush")
+print("PASS opt-in OTLP batching preserves labels and contiguous windows, flushes idle partial")
+
+# Repeated identical labels aggregate in a batch while distinct labels stay separate.
+metric_server.reset()
+with tempfile.TemporaryFile() as errors, proxy(
+    {"access": {"percent": 0}},
+    routes=[{"path": "/batch-same", "policy": {}}, {"path": "/fail", "policy": {}}],
+    OTEL_EXPORTER_OTLP_ENDPOINT=metric_url,
+    OTLP_BATCH_POINTS="4", OTLP_BATCH_MS="1000",
+    stderr=errors, stdout=subprocess.DEVNULL,
+) as call:
+    for _ in range(3):
+        assert call("/batch-same")[:2] == (200, b"A")
+    assert call("/fail")[:2] == (503, b"A")
+    eventually(lambda: len(metric_server.received) == 1)
+    points = bounded_points(metric_server.received[0][1], status=None)
+    assert len(points) == 2
+    grouped = {}
+    for point in points:
+        attrs = {a["key"]: a["value"]["stringValue"] for a in point["attributes"]}
+        grouped[attrs["route"]] = (attrs["status"], point["count"], point["bucketCounts"])
+    assert grouped == {
+        "/batch-same": ("200", "3", ["3"]),
+        "/fail": ("503", "1", ["1"]),
+    }
+    assert diagnostic_bytes(errors) == b""
+print("PASS OTLP batching aggregates identical labels and keeps distinct labels")
 
 # A delayed collector still receives the partial batch on configured shutdown drain.
 release = metric_server.reset(delay=.25)
@@ -1052,6 +1098,51 @@ finally:
     release.set()
 eventually(lambda: metric_server.completed == 1)
 print("PASS OTLP batching shutdown drain waits for partial flush and respects its deadline")
+
+# Queued observations past their flush deadline flush immediately when permits recover.
+batch_routes = [{"path": f"/batch-queued-{i}", "policy": {}} for i in range(12)]
+release = metric_server.reset(hold=True)
+with tempfile.TemporaryFile() as errors, proxy(
+    {"access": {"percent": 0}},
+    routes=batch_routes,
+    OTEL_EXPORTER_OTLP_ENDPOINT=metric_url,
+    OTLP_BATCH_POINTS="4", OTLP_BATCH_MS="500",
+    MAX_EXPORTS="1", stderr=errors, stdout=subprocess.DEVNULL,
+) as call:
+    try:
+        for i in range(4):
+            assert call(f"/batch-queued-{i}")[:2] == (200, b"A")
+        eventually(lambda: len(metric_server.received) == 1)
+        for i in range(4, 8):
+            assert call(f"/batch-queued-{i}")[:2] == (200, b"A")
+        time.sleep(.05)
+        for i in range(8, 12):
+            assert call(f"/batch-queued-{i}")[:2] == (200, b"A")
+        time.sleep(.6)
+        assert diagnostic_bytes(errors) == b""
+        assert len(metric_server.received) == 1
+        released_at = time.monotonic()
+        release.set()
+        eventually(lambda: len(metric_server.received) == 3)
+        assert time.monotonic() - released_at < .3
+        eventually(lambda: metric_server.completed == 3)
+        bodies = [bounded_points(body) for _, body in metric_server.received]
+        assert [routes(points) for points in bodies] == [
+            [f"/batch-queued-{i}" for i in range(4)],
+            [f"/batch-queued-{i}" for i in range(4, 8)],
+            [f"/batch-queued-{i}" for i in range(8, 12)],
+        ]
+        windows = [
+            (int(points[0]["startTimeUnixNano"]), int(points[0]["timeUnixNano"]))
+            for points in bodies
+        ]
+        assert windows[0][0] < windows[0][1]
+        assert windows[1][0] == windows[0][1]
+        assert windows[2][0] == windows[1][1]
+        assert windows[2][1] > windows[1][1]
+    finally:
+        release.set()
+print("PASS OTLP batching flushes expired queued batches immediately on permit recovery")
 
 # Queue and per-batch bounds hold under both the global and OTLP ceilings.
 for limits in (
