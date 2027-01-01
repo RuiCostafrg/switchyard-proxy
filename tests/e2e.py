@@ -672,6 +672,8 @@ class MetricHandler(BaseHTTPRequestHandler):
                 assert release.wait(5)
             if delay:
                 time.sleep(delay)
+            if status is None:
+                return  # Disconnect without sending headers.
             self.send_response(status)
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -1255,6 +1257,88 @@ disconnect_thread.join(2)
 listener.close()
 assert accepted == 2
 print("PASS disconnected OTLP batch collector releases permit without retry")
+
+# The HTTP array contains the same filtered objects as stdout, including duplicates.
+metric_server.reset()
+with tempfile.TemporaryFile() as output:
+    with proxy(
+        routes=[{"path": "/mute", "policy": {"access": {"percent": 0}}},
+                {"path": "/fail", "policy": {}}, {"path": "/ok", "policy": {}}],
+        FLUENT_BIT_URL=metric_url + "/logs", LOG_BATCH_RECORDS="3", LOG_BATCH_MS="500",
+        LOG_FIELDS='{"route":"path","status":"code"}', stdout=output,
+    ) as call:
+        for path in ("/ok", "/mute", "/fail", "/ok"):
+            assert call(path)[:2] == (503 if path == "/fail" else 200, b"A")
+        eventually(lambda: metric_server.completed == 1)
+        assert call("/fail")[:2] == (503, b"A")
+        eventually(lambda: metric_server.completed == 2)
+    output.seek(0)
+    lines = [json.loads(line) for line in output]
+    assert lines == [{"path": p, "code": c} for p, c in
+                     [("/ok", 200), ("/fail", 503), ("/ok", 200), ("/fail", 503)]]
+    assert [(p, json.loads(body)) for p, body in metric_server.received] == [
+        ("/logs", lines[:3]), ("/logs", lines[3:])]
+print("PASS log arrays preserve filtered stdout records and flush idle partials")
+
+# One POST in flight, one batch waiting for its slot and one queued.
+release = metric_server.reset(hold=True)
+with tempfile.TemporaryFile() as errors, proxy(
+    FLUENT_BIT_URL=metric_url, LOG_BATCH_RECORDS="2", LOG_BATCH_MS="10000",
+    MAX_LOG_EXPORTS="1", MAX_EXPORTS="2", stderr=errors,
+) as call:
+    try:
+        for i in range(7):
+            assert call()[:2] == (200, b"A")
+            if i == 1:
+                eventually(lambda: metric_server.active == 1)
+        eventually(lambda: diagnostic_bytes(errors) == b"export capacity exhausted\n")
+        assert len(metric_server.received) == 1
+    finally:
+        release.set()
+    eventually(lambda: metric_server.completed == 3)
+    assert metric_server.peak == 1
+    assert [len(json.loads(body)) for _, body in metric_server.received] == [2, 2, 2]
+print("PASS delayed log batches bound the queue and recover after overflow")
+
+# Leave an OTLP partial blocked behind a held POST. Shutdown must still start
+# the log partial within the same drain budget.
+release = metric_server.reset(hold=True)
+try:
+    with proxy(
+        FLUENT_BIT_URL=metric_url + "/logs", LOG_BATCH_RECORDS="8", LOG_BATCH_MS="10000",
+        OTEL_EXPORTER_OTLP_ENDPOINT=metric_url, OTLP_BATCH_POINTS="2", OTLP_BATCH_MS="10000",
+        MAX_OTLP_EXPORTS="1", MAX_LOG_EXPORTS="1", MAX_EXPORTS="2", EXPORT_DRAIN_MS="500",
+    ) as call:
+        for _ in range(2):
+            assert call()[:2] == (200, b"A")
+        eventually(lambda: metric_server.active == 1)
+        assert call("/fail")[:2] == (503, b"A")
+        assert len(metric_server.received) == 1
+        started = time.monotonic()
+    assert time.monotonic() - started < 2
+    assert [p for p, _ in metric_server.received] == ["/v1/metrics", "/logs"]
+    assert [e["status"] for e in json.loads(metric_server.received[1][1])] == [200, 200, 503]
+finally:
+    release.set()
+print("PASS blocked OTLP flush leaves room for partial log shutdown within one deadline")
+
+for status in (503, None):
+    metric_server.reset(status=status)
+    with tempfile.TemporaryFile() as errors, proxy(
+        FLUENT_BIT_URL=metric_url, LOG_BATCH_RECORDS="2", LOG_BATCH_MS="10000",
+        MAX_EXPORTS="1", MAX_LOG_EXPORTS="1", stderr=errors,
+    ) as call:
+        for _ in range(2):
+            assert call()[:2] == (200, b"A")
+        eventually(lambda: diagnostic_bytes(errors) == b"export failed\n")
+        assert len(metric_server.received) == 1
+        metric_server.reset()
+        for _ in range(2):
+            assert call("/fail")[:2] == (503, b"A")
+        eventually(lambda: metric_server.completed == 1)
+        assert [e["status"] for e in json.loads(metric_server.received[0][1])] == [503, 503]
+        assert diagnostic_bytes(errors) == b"export failed\n"
+print("PASS failed and disconnected log batches report once and release both permits")
 
 metric_server.shutdown()
 metric_server.server_close()
