@@ -681,6 +681,7 @@ class MetricHandler(BaseHTTPRequestHandler):
             with server.lock:
                 server.active -= 1
                 server.completed += 1
+                server.lock.notify_all()
 
     def log_message(self, *args):
         pass
@@ -692,6 +693,8 @@ class MetricServer(ThreadingHTTPServer):
 
     def reset(self, hold=False, delay=0.0, status=200):
         with self.lock:
+            # Even a timed-out POST can still be finishing in the collector.
+            assert self.lock.wait_for(lambda: self.active == 0, timeout=5)
             self.received.clear()
             self.active = 0
             self.peak = 0
@@ -704,7 +707,8 @@ class MetricServer(ThreadingHTTPServer):
 
 
 metric_server = MetricServer(("127.0.0.1", 0), MetricHandler)
-metric_server.lock = threading.Lock()
+metric_server.lock = threading.Condition()
+metric_server.active = 0
 metric_server.received = []
 threading.Thread(target=metric_server.serve_forever, daemon=True).start()
 metric_url = f"http://127.0.0.1:{metric_server.server_port}"
@@ -1000,7 +1004,7 @@ with tempfile.TemporaryFile() as errors, proxy(
     routes=[{"path": f"/batch-full-{i}", "policy": {}} for i in range(4)]
     + [{"path": "/batch-idle", "policy": {}}],
     OTEL_EXPORTER_OTLP_ENDPOINT=metric_url,
-    OTLP_BATCH_POINTS="4", OTLP_BATCH_MS="400",
+    OTLP_BATCH_POINTS="4", OTLP_BATCH_MS="1000",
     EXPORT_DRAIN_MS="1000", stderr=errors, stdout=subprocess.DEVNULL,
 ) as call:
     for i in range(4):
@@ -1028,6 +1032,7 @@ with tempfile.TemporaryFile() as errors, proxy(
     assert first_window[0] < first_window[1]
     assert second_window[0] == first_window[1]
     assert second_window[1] > second_window[0]
+eventually(lambda: metric_server.completed == 2)
 assert len(metric_server.received) == 2
 print("PASS opt-in OTLP batching preserves labels and contiguous windows, flushes idle partial")
 
@@ -1055,6 +1060,7 @@ with tempfile.TemporaryFile() as errors, proxy(
         "/fail": ("503", "1", ["1"]),
     }
     assert diagnostic_bytes(errors) == b""
+eventually(lambda: metric_server.completed == 1)
 print("PASS OTLP batching aggregates identical labels and keeps distinct labels")
 
 # A delayed collector still receives the partial batch on configured shutdown drain.

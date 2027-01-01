@@ -192,17 +192,25 @@ struct QueuedPoint {
 }
 
 fn aggregate_points(observations: Vec<QueuedPoint>, start_ns: u128, end_ns: u128) -> Vec<Value> {
-    let mut groups: Vec<(Vec<Value>, u64, f64)> = Vec::new();
-    for observation in observations {
-        if let Some((_, count, sum)) = groups
-            .iter_mut()
-            .find(|(attributes, _, _)| *attributes == observation.attributes)
-        {
+    // metric_attributes emits a fixed key order. Borrow those labels for
+    // lookup and keep the output in first-observation order.
+    let mut indices = std::collections::HashMap::new();
+    let mut groups: Vec<(&[Value], u64, f64)> = Vec::new();
+    for observation in &observations {
+        let attributes = observation.attributes.as_slice();
+        // A single busy route often fills the entire batch.
+        if let Some((_, count, sum)) = groups.first_mut().filter(|g| g.0 == attributes) {
             *count += 1;
             *sum += observation.sum;
-        } else {
-            groups.push((observation.attributes, 1, observation.sum));
+            continue;
         }
+        let index = *indices.entry(attributes).or_insert_with(|| {
+            groups.push((attributes, 0, 0.0));
+            groups.len() - 1
+        });
+        let (_, count, sum) = &mut groups[index];
+        *count += 1;
+        *sum += observation.sum;
     }
     groups
         .into_iter()
@@ -865,6 +873,11 @@ mod tests {
                     attributes: first.clone(),
                     sum: 3.5,
                 },
+                QueuedPoint {
+                    at,
+                    attributes: second.clone(),
+                    sum: 0.5,
+                },
             ],
             100,
             200,
@@ -879,9 +892,9 @@ mod tests {
         assert_eq!(points[1]["attributes"], json!(second));
         assert_eq!(points[1]["startTimeUnixNano"], "100");
         assert_eq!(points[1]["timeUnixNano"], "200");
-        assert_eq!(points[1]["count"], "1");
-        assert_eq!(points[1]["sum"], 2.5);
-        assert_eq!(points[1]["bucketCounts"], json!(["1"]));
+        assert_eq!(points[1]["count"], "2");
+        assert_eq!(points[1]["sum"], 3.0);
+        assert_eq!(points[1]["bucketCounts"], json!(["2"]));
     }
 
     #[test]
