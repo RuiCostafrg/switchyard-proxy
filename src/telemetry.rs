@@ -526,7 +526,7 @@ impl Export {
                     "status",
                     "response_type",
                     "response_base64",
-                    "recorded_at_ms",
+                    "recorded_at_us",
                     "request_encoding",
                     "response_encoding",
                     "request_headers",
@@ -851,7 +851,7 @@ pub(super) struct RecordedRequest {
     request_type: Option<String>,
     request_encoding: Option<String>,
     headers: Value,
-    received_ms: u64,
+    received_us: u64,
     body: Bytes,
 }
 
@@ -861,11 +861,11 @@ impl Export {
             headers: selected(&self.capture_headers, &call.headers),
             request_type: text(&call.headers, "content-type").map(str::to_owned),
             request_encoding: text(&call.headers, "content-encoding").map(str::to_owned),
-            received_ms: call
+            received_us: call
                 .received
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
-                .as_millis() as u64,
+                .as_micros() as u64,
             method: call.method,
             target: call.target,
             request_id: call.headers.remove("x-request-id").unwrap(),
@@ -902,7 +902,7 @@ impl Export {
                 "request_id":call.request_id.to_str().unwrap(),"hop":hop,"version":1,"upstream":(["A","B"][index]),"method":call.method.as_str(),
                 "target":call.target,"request_type":call.request_type,
                 "request_base64":keep_request.then(|| STANDARD.encode(&call.body)),"status":status.as_u16(),
-                "recorded_at_ms":call.received_ms,"request_encoding":call.request_encoding,"request_headers":call.headers,
+                "recorded_at_us":call.received_us,"request_encoding":call.request_encoding,"request_headers":call.headers,
                 "response_encoding":text(&headers, "content-encoding"),"response_headers":selected(&names, &headers),
                 "response_type":text(&headers, "content-type"),"response_base64":fields.includes("response_base64").then(|| STANDARD.encode(body))
             }));

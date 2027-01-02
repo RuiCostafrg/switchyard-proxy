@@ -115,6 +115,20 @@ async fn main() -> ExitCode {
     })
 }
 
+/// Open a file that only its owner can read, also when it already exists.
+fn private(path: &str, options: &mut OpenOptions) -> Result<File, String> {
+    options.create(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(options, 0o600);
+    let open = || {
+        let file = options.open(path)?;
+        #[cfg(unix)]
+        file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        Ok(file)
+    };
+    open().map_err(|e: std::io::Error| format!("cannot open {path}: {e}"))
+}
+
 struct Recorder {
     redactor: Redactor,
     /// The file and how many recordings were stored.
@@ -124,13 +138,7 @@ struct Recorder {
 async fn record(args: &[String]) -> Result<ExitCode, String> {
     let flags = flags(args, &["--out", "--listen", "--redact"], &[])?;
     let path = required(&flags, "--out")?;
-    let mut options = OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let file = options
-        .open(path)
-        .map_err(|e| format!("cannot open {path}: {e}"))?;
+    let file = private(path, OpenOptions::new().append(true))?;
     let names = flags.get("--redact").into_iter().flatten();
     let names = names.flat_map(|list| list.split(','));
     let names = names.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty());
@@ -183,7 +191,10 @@ async fn store(State(recorder): State<Arc<Recorder>>, req: Request) -> StatusCod
         }
     };
     let mut out = recorder.out.lock().unwrap();
+    let length = out.0.metadata().map(|m| m.len());
     if let Err(e) = out.0.write_all(format!("{line}\n").as_bytes()) {
+        // Half a line would spoil the next recording too.
+        let _ = length.and_then(|length| out.0.set_len(length));
         eprintln!("cannot store a recording: {e}");
         return StatusCode::INTERNAL_SERVER_ERROR;
     }
@@ -337,11 +348,17 @@ async fn send(
     };
     let request = client.request(method, url).headers(headers);
     let response = request.body(entry.request.body.clone()).send();
-    let response = response.await.map_err(explain)?;
+    let mut response = response.await.map_err(explain)?;
     let status = response.status().as_u16();
     let headers = response.headers().clone();
-    let body = response.bytes().await.map_err(explain)?;
-    Ok((status, message(&headers, body.into())))
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(explain)? {
+        if body.len() + chunk.len() > MAX_BODY {
+            return Err("response too large to compare".into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok((status, message(&headers, body)))
 }
 
 async fn run(args: &[String]) -> Result<ExitCode, String> {
@@ -485,7 +502,8 @@ async fn run(args: &[String]) -> Result<ExitCode, String> {
             "passed": passed, "failed": failures.len(), "skipped": skipped,
             "early_upstream_calls": stage.early, "failures": failed,
         });
-        fs::write(file, format!("{report:#}\n"))
+        private(file, OpenOptions::new().write(true).truncate(true))?
+            .write_all(format!("{report:#}\n").as_bytes())
             .map_err(|e| format!("cannot write {file}: {e}"))?;
     }
     Ok(ExitCode::from(u8::from(!failures.is_empty())))

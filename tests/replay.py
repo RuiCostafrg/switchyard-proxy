@@ -137,6 +137,9 @@ def order(amount):
 
 
 # Record through an edge proxy and a dependency proxy.
+# An existing file may be readable by others. The recorder must close that.
+open(RECORDINGS, "w").close()
+os.chmod(RECORDINGS, 0o644)
 recorder, edge, inner = free_port(), free_port(), free_port()
 with process("switchyard-replay", "record", "--out", RECORDINGS, "--redact", "email",
              "--listen", f"127.0.0.1:{recorder}") as recording:
@@ -168,7 +171,7 @@ lines = [json.loads(line) for line in raw.splitlines()]
 everything = raw + "".join(base64.b64decode(l[k]).decode("latin1") for l in lines
                            for k in ("request_base64", "response_base64"))
 assert "ana" not in everything and "live-secret" not in everything and "redacted-" in everything
-assert all(abs(l["recorded_at_ms"] - time.time() * 1000) < 60000 for l in lines)
+assert all(abs(l["recorded_at_us"] / 1e6 - time.time()) < 60 for l in lines)
 print("PASS recording through two proxies, private file, redaction and refusal")
 
 RULES = os.path.join(TMP, "rules.json")
@@ -188,6 +191,7 @@ def replay(fault=None, *extra, propagate=True, rules=True, writes=True, recordin
         done = subprocess.run([os.path.join(BIN, "switchyard-replay"), *args], text=True,
                               capture_output=True, timeout=20)
     assert done.returncode in (0, 1), done.stderr
+    assert stat.S_IMODE(os.stat(report).st_mode) == 0o600
     with open(report) as f:
         result = json.load(f)
     assert done.returncode == (result["failed"] > 0), done.stdout

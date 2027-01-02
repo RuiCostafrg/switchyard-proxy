@@ -178,7 +178,7 @@ export LOG_FIELDS='{"status":"http_code","duration_ms":"latency","upstream":"var
 export CAPTURE_FIELDS='{"status":"code","method":"verb","response_base64":"result"}'
 ```
 
-Field maps are global allowlists from canonical keys to unique output names. Unset means all fields. LOG_FIELDS accepts route, upstream, shadow, status, duration_ms. CAPTURE_FIELDS accepts request_id, hop, version, upstream, method, target, request_type, request_encoding, request_headers, request_base64, status, response_type, response_encoding, response_headers, response_base64, recorded_at_ms. `switchyard-replay` needs them all under their own names. Omitted keys are never sent. This controls top-level fields, not redaction inside encoded bodies. Avoid indexing raw bodies in Elasticsearch. Send full fixtures to restricted object storage via a receiver if replay is required.
+Field maps are global allowlists from canonical keys to unique output names. Unset means all fields. LOG_FIELDS accepts route, upstream, shadow, status, duration_ms. CAPTURE_FIELDS accepts request_id, hop, version, upstream, method, target, request_type, request_encoding, request_headers, request_base64, status, response_type, response_encoding, response_headers, response_base64, recorded_at_us. `switchyard-replay` needs them all under their own names. Omitted keys are never sent. This controls top-level fields, not redaction inside encoded bodies. Avoid indexing raw bodies in Elasticsearch. Send full fixtures to restricted object storage via a receiver if replay is required.
 
 ## Capture both sides of a dependency
 
@@ -217,7 +217,7 @@ cargo build --locked
 target/debug/switchyard-replay record --out recordings.jsonl --redact email,phone
 ```
 
-`--redact` replaces the values of these names in JSON bodies, form bodies and query strings, at any depth. Within one `record` process equal values get equal tokens, so they still match between the request and the upstream call. A recording whose body is neither JSON nor a form is refused, because it cannot be checked. Paths, recorded headers and personal data under other names are kept, so review the file before you share it. The receiver has no authentication. It listens on 127.0.0.1:7070 unless you set `--listen`, so keep it on a private network.
+`--redact` replaces the values of these names in JSON bodies, form bodies and query strings, at any depth. Within one `record` process equal values get equal tokens, so they still match between the request and the upstream call. With `--redact`, a recording whose body is neither JSON nor a form is refused, because it cannot be checked. Number tokens have nine digits, so that they fit in 32 bits. Two different numbers can rarely get the same one. Paths, recorded headers and personal data under other names are kept, so review the file before you share it. The receiver has no authentication. It listens on 127.0.0.1:7070 unless you set `--listen`, so keep it on a private network. Do not name headers that carry keys or tokens in CAPTURE_HEADERS.
 
 **2. Replay.** Start the new service with its upstream URLs pointing at addresses of your choice, here `TAX_URL=http://127.0.0.1:9001`. Then run:
 
@@ -235,7 +235,7 @@ FAIL 2 x GET
 40 passed, 2 failed
 ```
 
-It compares the status, the media type, the body (by the rules in [Compare responses](#compare-responses)) and any response headers named in CAPTURE_HEADERS. Upstream calls must match in method, path, query parameters, media type, body and the request headers named in CAPTURE_HEADERS of their proxy. It reports calls that are missing, unexpected or changed, but not a different order. Requests run one at a time, so this is not a load test.
+It compares the status, the media type, the body (by the rules in [Compare responses](#compare-responses)) and any response headers named in CAPTURE_HEADERS. Upstream calls must match in method, path, query parameters, media type, body and the request headers named in CAPTURE_HEADERS of their proxy. It reports calls that are missing, unexpected or changed, but not a different order. Requests run one at a time, so this is not a load test. The whole file is held in memory, so record a short window rather than days of traffic.
 
 Only GET, HEAD and OPTIONS are sent unless you add `--allow-writes`. Never point `--target` at a live system. Credentials are not recorded, so add test ones with `--header 'Authorization: Bearer test'`. See `switchyard-replay --help` for the other options.
 
@@ -249,7 +249,7 @@ Only GET, HEAD and OPTIONS are sent unless you add `--allow-writes`. Never point
 
 **4. Investigate.** `--report report.json` lists each failure by request ID for a script or an AI assistant. It leaves response bodies out unless you add `--include-bodies`. Let the assistant fix the service, not the rules or the recordings.
 
-Recording is best effort, so a lost upstream recording shows up as an unexpected call. If the new service passes on X-Request-ID, late upstream calls are matched to the right request.
+Recording is best effort, so a lost upstream recording shows up as an unexpected call. If the new service passes on X-Request-ID, late upstream calls are matched to the right request. Without it, a late call counts towards the request running at that moment. Calls made before the first request, such as startup checks, are counted in the output but do not fail the run.
 
 ## Tell migrations apart
 

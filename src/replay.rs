@@ -27,7 +27,7 @@ struct Fixture {
     response_type: Option<String>,
     response_encoding: Option<String>,
     response_base64: String,
-    recorded_at_ms: u64,
+    recorded_at_us: u64,
     #[serde(default)]
     request_headers: Vec<(String, Option<String>)>,
     #[serde(default)]
@@ -97,7 +97,7 @@ pub struct Exchange {
     pub hop: String,
     /// Which service answered, A or B.
     pub upstream: String,
-    pub at_ms: u64,
+    pub at_us: u64,
     pub method: String,
     pub target: String,
     pub request: Message,
@@ -128,7 +128,7 @@ pub fn parse(line: &str) -> Result<Exchange, String> {
         id: f.request_id,
         hop: f.hop,
         upstream: f.upstream,
-        at_ms: f.recorded_at_ms,
+        at_us: f.recorded_at_us,
         method: f.method,
         target: f.target,
         status: f.status,
@@ -390,7 +390,7 @@ pub fn plan(
     upstreams: &[&str],
     writes: bool,
 ) -> Result<Plan, String> {
-    exchanges.sort_by_key(|e| e.at_ms);
+    exchanges.sort_by_key(|e| e.at_us);
     let mut entries: Vec<Exchange> = Vec::new();
     let mut calls: HashMap<String, Vec<(Exchange, bool)>> = HashMap::new();
     let mut seen: HashMap<String, usize> = HashMap::new();
@@ -460,7 +460,7 @@ mod tests {
             id: id.into(),
             hop: hop.into(),
             upstream: "A".into(),
-            at_ms: 1,
+            at_us: 1,
             method: method.into(),
             target: target.into(),
             request: message(sent),
@@ -500,11 +500,11 @@ mod tests {
             "version": 1, "request_id": "1", "hop": "edge", "upstream": "A", "method": "GET",
             "target": "/a?b=c", "request_type": null, "request_encoding": null,
             "request_base64": "", "status": 302, "response_type": "text/plain",
-            "response_encoding": "gzip", "response_base64": "QQ==", "recorded_at_ms": 7,
+            "response_encoding": "gzip", "response_base64": "QQ==", "recorded_at_us": 7,
             "request_headers": [["accept", "x"]], "response_headers": [["etag", null], ["location", "/b"], ["location", "/c"]]
         });
         let e = parse(&line.to_string()).unwrap();
-        assert_eq!((e.status, e.at_ms, e.target.as_str()), (302, 7, "/a?b=c"));
+        assert_eq!((e.status, e.at_us, e.target.as_str()), (302, 7, "/a?b=c"));
         assert_eq!(e.request.all_headers(), [("accept", "x")]);
         assert_eq!(e.response.body, b"A");
         assert_eq!(
@@ -719,7 +719,7 @@ mod tests {
     fn plan_orders_requests_and_explains_what_it_leaves_out() {
         let edge = |id: &str, method: &str| exchange(id, "edge", method, "/", "", "");
         let mut later = edge("later", "HEAD");
-        later.at_ms = 9;
+        later.at_us = 9;
         let mut by_b = edge("b", "GET");
         by_b.upstream = "B".into();
         let all = vec![
