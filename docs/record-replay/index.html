@@ -11,7 +11,7 @@
 --bg:light-dark(#fff,#0e1116);--ink:light-dark(#0b0d12,#f4f6fa);--soft:light-dark(#e9ebef,#262c36);
 --a:light-dark(#0a5cff,#5b92ff);--b:#ffb400;--bad:light-dark(#e6261f,#ff6a62);--ok:light-dark(#00874b,#2ccc81)}
 :root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
-*{box-sizing:border-box;min-width:0}
+*,*::before{box-sizing:border-box;min-width:0}
 html,body{height:100%;margin:0}
 body{background:var(--bg);color:var(--ink);font:500 18px/1.5 Figtree,system-ui,sans-serif;display:flex;flex-direction:column;overflow:hidden}
 main{flex:1;min-height:0;display:flex;overflow-x:auto;overflow-y:hidden;scroll-snap-type:x mandatory;scrollbar-width:none}
@@ -104,7 +104,7 @@ nav>button{flex:none}
 <section id="why" aria-label="Why tests are not enough">
 <div><h2>Passing tests does not mean behaving the same</h2>
 <p>Anthropic rewrote a live API. Its tests were almost all green, yet most real inputs did not match. Comparing with real traffic found the rest.</p>
-<small>Source: <a href="https://www.anthropic.com/research/migrating-api-to-rust">Migrating our API to Rust, Anthropic, 2026</a></small></div>
+<small>Source: <a href="https://www.anthropic.com/research/migrating-api-to-rust">Anthropic, November 2026</a></small></div>
 <div class="pic bars">
 <div><b data-count="98">98%</b>of tests passed<div class="track" style="--w:98%;--c:var(--a)"><i></i></div></div>
 <div><b data-count="24">24%</b>of real inputs matched at that time<div class="track" style="--w:24%;--c:var(--bad)"><i></i></div></div>
@@ -162,12 +162,12 @@ nav>button{flex:none}
 <section id="roles" aria-label="Who decides">
 <div><h2>Code judges, AI repairs, people set the rules</h2>
 <p>AI is good at finding a cause in many failures. It must not decide what counts as correct, because it can make a check pass in the wrong way.</p></div>
-<div class="pic"><svg viewBox="0 0 600 480" data-loop="7" data-still="2.2" role="img" aria-label="A loop from code that compares, to AI that fixes, to a person who reviews">
-<path id="o1" class="l draw" pathLength="1" d="M300 50H440L550 160V330L440 440H160L50 330V160L160 50Z"/>
-<circle class="s" cx="300" cy="50" r="22" data-at="0 .5"/><circle class="s" cx="550" cy="270" r="22" data-at="1.9 2.6"/><circle class="s" cx="50" cy="270" r="22" data-at="4.9 5.6"/>
+<div class="pic"><svg viewBox="0 0 600 520" data-loop="7" data-still="2.2" role="img" aria-label="A loop from code that compares, to AI that fixes, to a person who reviews">
+<path id="o1" class="l draw" pathLength="1" d="M300 50H440L550 160V370L440 480H160L50 370V160L160 50Z"/>
+<circle class="s" cx="300" cy="50" r="22" data-at="0 .5"/><circle class="s" cx="550" cy="270" r="22" data-at="1.9 2.6"/><circle class="s" cx="50" cy="330" r="22" data-at="4.7 5.4"/>
 <text class="mid" x="300" y="112">Code compares</text><text class="mid thin" x="300" y="142">the same way every time</text>
 <text class="end" x="510" y="232">AI finds causes</text><text class="end thin" x="510" y="262">and fixes the new service</text>
-<text x="90" y="332">A person reviews</text><text class="thin" x="90" y="362">fixes and accepted differences</text>
+<text x="90" y="322">A person reviews</text><text class="thin" x="90" y="352">fixes and accepted differences</text>
 <g data-run="o1 0 7" data-k="tb"></g></svg></div></section>
 
 <section id="migrate" aria-label="Migration steps">
@@ -307,9 +307,10 @@ addEventListener('keydown',e=>{
   else if(e.key==='f')document.documentElement.requestFullscreen?.().catch(()=>{});
 });
 
-/* One clock, for the visible slide only. */
+/* One clock, for the visible slide only. A frame can carry a time from just
+   before the slide changed. */
 if(!calm)(function frame(now){
-  const s=slides[active],t=(now-since)/1000,svg=s?.querySelector('[data-loop]');
+  const s=slides[active],t=Math.max(0,now-since)/1000,svg=s?.querySelector('[data-loop]');
   if(svg)draw(svg,t%svg.dataset.loop);
   if(s?.id==='compare'&&auto&&Math.floor(t/3.2)%cases.length!==kase)showCase(Math.floor(t/3.2)%cases.length);
   if(s?.id==='migrate'&&drive&&Math.floor(t/3.4)%steps.length!==step)showStep(Math.floor(t/3.4)%steps.length);
