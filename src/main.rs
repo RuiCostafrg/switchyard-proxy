@@ -1,3 +1,4 @@
+mod comparison;
 mod telemetry;
 use axum::{
     Router,
@@ -9,7 +10,7 @@ use axum::{
 };
 use reqwest::{Client, Url};
 use std::{env, sync::Arc, time::Duration};
-use switchyard_proxy::Routes;
+use switchyard_proxy::{Routes, compare::Outcome};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::Semaphore,
@@ -26,6 +27,7 @@ struct App {
     shadows: Arc<Semaphore>,
     shadow_timeout: Option<Duration>,
     captures: Arc<Semaphore>,
+    comparisons: Arc<Semaphore>,
     requests: Semaphore,
     limit: usize,
     upload_timeout: Option<Duration>,
@@ -200,23 +202,69 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Result<Response, St
     let one_shot = app.release_upload_buffers
         && !call.body.is_empty()
         && (!capture || !app.export.captures_request_body());
-    if policy.mirror(call.method.as_str(), app.writes)
-        && let Ok(slot) = app.shadows.clone().try_acquire_owned()
-    {
+    let mirror = policy.mirror(call.method.as_str(), app.writes);
+    let shadow_slot = mirror
+        .then(|| app.shadows.clone().try_acquire_owned().ok())
+        .flatten();
+    let mut primary_sender = None;
+    let mut pending = None;
+    if let Some(rules) = policy.compare.as_ref().filter(|_| mirror) {
+        let exchange = comparison::Exchange {
+            route: route.to_owned(),
+            request_id: id,
+            method: call.method.to_string(),
+            path: parts.uri.path().to_owned(),
+            primary: index,
+        };
+        let admitted = if shadow_slot.is_none() {
+            Err("shadow_capacity")
+        } else {
+            app.comparisons
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| "comparison_capacity")
+        };
+        match admitted {
+            Ok(permit) => {
+                let (sender, primary) = tokio::sync::oneshot::channel();
+                primary_sender = Some(sender);
+                pending = Some(comparison::Pending {
+                    exchange,
+                    rules: rules.clone(),
+                    primary,
+                    permit,
+                });
+            }
+            Err(reason) => app
+                .export
+                .compared(&exchange, &Outcome::Skipped(reason), None),
+        }
+    }
+    if let Some(slot) = shadow_slot {
         let route = route.to_owned();
         let mut copy = call.clone();
         copy.headers
             .insert("x-switchyard-shadow", "1".parse().unwrap());
         let app = app.clone();
         tokio::spawn(async move {
-            let _slot = slot;
+            let slot = slot;
             let start = std::time::Instant::now();
             let result = send(&app, copy, 1 - index, one_shot, app.shadow_timeout).await;
             app.export
                 .observe(&route, access, 1 - index, true, status(&result), start);
-            if let Ok(mut res) = result {
-                while let Ok(Some(_)) = res.chunk().await {}
-            }
+            let Some(pending) = pending else {
+                if let Ok(mut res) = result {
+                    while let Ok(Some(_)) = res.chunk().await {}
+                }
+                return;
+            };
+            let shadow = match result {
+                Ok(res) => comparison::collect(res, app.limit).await,
+                Err(_) => Err("shadow_failed"),
+            };
+            // A slow client must not hold mirror capacity.
+            drop(slot);
+            pending.finish(app, shadow).await;
         });
     }
     let start = std::time::Instant::now();
@@ -234,6 +282,9 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Result<Response, St
     let mut res = match result {
         Ok(res) => res,
         Err(code) => {
+            if let Some(sender) = primary_sender {
+                let _ = sender.send(Err("primary_failed"));
+            }
             if capture {
                 app.export
                     .record(call.into(), index, code, HeaderMap::new(), Vec::new());
@@ -244,7 +295,8 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Result<Response, St
     clean(res.headers_mut());
     let mut response = res.status().into_response();
     *response.headers_mut() = res.headers().clone();
-    *response.body_mut() = if capture
+    let tap = primary_sender.map(|sender| comparison::Tap::new(&res, app.limit, sender));
+    let body = if capture
         && res
             .content_length()
             .is_none_or(|len| len <= app.limit as u64)
@@ -253,6 +305,10 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Result<Response, St
         telemetry::capture_stream(res, app.clone(), call, index, slot)
     } else {
         Body::from_stream(res.bytes_stream())
+    };
+    *response.body_mut() = match tap {
+        Some(tap) => tap.wrap(body),
+        None => body,
     };
     Ok(response)
 }
@@ -306,6 +362,7 @@ async fn main() {
         client: client.build().unwrap(),
         shadows: Arc::new(Semaphore::new(number("MAX_SHADOWS", 16))),
         captures: Arc::new(Semaphore::new(number("MAX_CAPTURES", 16))),
+        comparisons: Arc::new(Semaphore::new(number("MAX_COMPARISONS", 16))),
         requests: Semaphore::new(number("MAX_REQUESTS", 64)),
         limit: number("MAX_BODY_BYTES", 1048576),
         shadow_timeout: env::var("SHADOW_TIMEOUT_MS")

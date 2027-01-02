@@ -1,6 +1,9 @@
+pub mod compare;
+use compare::Compare;
 use serde::Deserialize;
+use std::sync::Arc;
 
-#[derive(Clone, Copy, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Policy {
     pub b_percent: u8,
@@ -8,6 +11,8 @@ pub struct Policy {
     pub capture: bool,
     pub recording: Filter,
     pub access: Filter,
+    /// Compare shadow responses with the primary. Requires `shadow`.
+    pub compare: Option<Arc<Compare>>,
 }
 
 #[derive(Clone, Copy, Default, Deserialize)]
@@ -33,6 +38,10 @@ impl Policy {
         .into_iter()
         .flatten()
         .any(|n| n > 100)
+            || self
+                .compare
+                .as_ref()
+                .is_some_and(|c| !self.shadow || c.invalid())
     }
 }
 
@@ -65,7 +74,7 @@ impl Routes {
                     || (r.prefix && r.path.ends_with('/'))
             })
         {
-            return Err("invalid path or percentage".into());
+            return Err("invalid path, percentage or compare settings".into());
         }
         // Keep early hits linear. Never reorder across a prefix, and only
         // index long runs in mixed tables to avoid many small searches.
@@ -193,6 +202,19 @@ mod tests {
         ] {
             let rule = serde_json::json!([{"path":path,"prefix":prefix,"policy":{"b_percent":n}}]);
             assert!(Routes::parse("{}", &rule.to_string()).is_err());
+        }
+    }
+
+    #[test]
+    fn compare_needs_shadow_and_json_pointers() {
+        for (policy, valid) in [
+            (r#"{"shadow":true,"compare":{}}"#, true),
+            (r#"{"shadow":true,"compare":{"ignore":["/a/*/b"]}}"#, true),
+            (r#"{"shadow":true,"compare":{"ignore":["/a","b"]}}"#, false),
+            (r#"{"shadow":true,"compare":{"typo":[]}}"#, false),
+            (r#"{"compare":{}}"#, false),
+        ] {
+            assert_eq!(Routes::parse(policy, "[]").is_ok(), valid, "{policy}");
         }
     }
 

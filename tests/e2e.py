@@ -13,12 +13,23 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 events = []
+# (server, path) -> (status, extra headers, body) for comparison tests
+replies = {}
 
 class Dummy(BaseHTTPRequestHandler):
     def do_GET(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         name = self.server.name
         events.append((name, self.path, self.headers, body))
+        if (name, self.path.split("?")[0]) in replies:
+            status, headers, data = replies[name, self.path.split("?")[0]]
+            self.send_response(status)
+            for header in {"Content-Length": str(len(data)), **headers}.items():
+                self.send_header(*header)
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(data)
+            return
         if name == "collector" and self.path == "/hold":
             assert release_export.wait(5)
         if name=="A" and self.path=="/checkout":
@@ -1517,3 +1528,125 @@ with proxy(
 print("PASS upstream idle cap bounds idle sockets without limiting concurrent requests")
 reuse_server.shutdown()
 reuse_server.server_close()
+
+
+def comparison_exports():
+    """Mismatch logs and comparison counts as {(route, primary, result, reason): n}."""
+    logs, counts = [], {}
+    for name, path, _, data in list(events):
+        if name != "collector":
+            continue
+        data = json.loads(data)
+        if path == "/logs":
+            logs += [e for e in (data if isinstance(data, list) else [data]) if "primary_status" in e or "why" in e]
+            continue
+        for metric in data["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]:
+            if metric["name"] != "switchyard.comparisons":
+                continue
+            assert metric["sum"]["aggregationTemporality"] == 1 and metric["sum"]["isMonotonic"]
+            for point in metric["sum"]["dataPoints"]:
+                assert int(point["startTimeUnixNano"]) < int(point["timeUnixNano"])
+                attrs = {a["key"]: a["value"]["stringValue"] for a in point["attributes"]}
+                assert attrs.pop("hop") == "edge"
+                key = tuple(attrs[k] for k in ("route", "primary", "result", "reason"))
+                counts[key] = counts.get(key, 0) + int(point["asInt"])
+    return logs, counts
+
+
+def compared(**expected):
+    """Wait for the exact counts on the default route, keyed result_reason."""
+    want = {("default", "A", *key.split("_", 1)): n for key, n in expected.items()}
+    eventually(lambda: comparison_exports()[1] == want)
+    return comparison_exports()[0]
+
+
+def both(path, a_reply, b_reply):
+    for name, (status, data, *headers) in (("A", a_reply), ("B", b_reply)):
+        replies[name, path] = (status, headers[0] if headers else {}, data)
+
+
+import gzip
+
+both("/same", (200, b'{"id":1,"at":5,"n":2}'), (200, b'{ "n":2.0, "at":9, "id":1 }'))
+both("/body", (200, b'{"price":10,"at":1}'), (200, b'{"price":12,"at":2}'))
+both("/status", (200, b"x"), (500, b"x"))
+both("/gzip", (200, gzip.compress(b'{"a":1}', 1), {"Content-Encoding": "gzip"}), (200, b'{"a":1}'))
+both("/brotli", (200, b"one", {"Content-Encoding": "br"}), (200, b"two", {"Content-Encoding": "br"}))
+comparing = {"shadow": True, "access": {"percent": 0}, "compare": {"ignore": ["/at"]}}
+sinks = dict(FLUENT_BIT_URL=collector+"/logs", OTEL_EXPORTER_OTLP_ENDPOINT=collector)
+for batching in ({}, dict(OTLP_BATCH_POINTS="8", LOG_BATCH_RECORDS="8")):
+    with proxy(comparing, **sinks, **batching) as call:
+        # The client always receives the primary response, even when B differs.
+        for path in ("/same", "/gzip", "/brotli", "/body?token=private", "/status"):
+            status, _, data = replies["A", path.split("?")[0]]
+            assert call(path)[:2] == (status, data)
+        assert call("/body", "HEAD")[:2] == (200, b"")
+        # Unmirrored writes are not comparisons.
+        assert call("/body", "POST")[0] == 200
+        logs = compared(match_none=3, mismatch_body=1, mismatch_status=1, skipped_unsupported_encoding=1)
+        eventually(lambda: len(comparison_exports()[0]) == 2)
+        logs = {log["path"]: log for log in comparison_exports()[0]}
+        ids = {log.pop("request_id") for log in logs.values()}
+        assert ids <= {h["X-Request-ID"] for n, _, h, _ in events if n == "B"} and len(ids) == 2
+        common = {"event": "response_mismatch", "hop": "edge", "route": "default", "method": "GET",
+                  "primary": "A", "shadow": "B", "primary_status": 200, "paths_truncated": False}
+        assert logs == {
+            "/body": {**common, "path": "/body", "shadow_status": 200, "body_match": False, "paths": ["/price"]},
+            "/status": {**common, "path": "/status", "shadow_status": 500, "body_match": True, "paths": []},
+        }
+        assert "private" not in str(logs)
+print("PASS response comparison, ignored paths, mismatch logs, counts and primary always answers")
+
+with proxy({**comparing, "b_percent": 100}, **sinks,
+           MISMATCH_FIELDS='{"event":"why","paths":"where","primary_base64":"mine","shadow_base64":"theirs"}') as call:
+    assert call("/body")[1] == replies["B", "/body"][2]
+    eventually(lambda: comparison_exports()[0])
+    assert comparison_exports()[0] == [{
+        "why": "response_mismatch", "where": ["/price"],
+        "mine": base64.b64encode(replies["B", "/body"][2]).decode(),
+        "theirs": base64.b64encode(replies["A", "/body"][2]).decode()}]
+    eventually(lambda: comparison_exports()[1] == {("default", "B", "mismatch", "body"): 1})
+print("PASS mismatch field mapping, opt-in bodies and B as primary")
+
+both("/large", (200, b"x" * 9), (200, b"x" * 9))
+both("/large-status", (200, b"x" * 9), (404, b"y"))
+with proxy(comparing, **sinks, MAX_BODY_BYTES="8") as call:
+    assert call("/large")[1] == b"x" * 9 and call("/large-status")[1] == b"x" * 9
+    compared(skipped_body_too_large=1, mismatch_status=1)
+    eventually(lambda: [e["body_match"] for e in comparison_exports()[0]] == [None])
+with proxy(comparing, **sinks, SERVICE_B="http://127.0.0.1:1") as call:
+    assert call()[:2] == (200, b"A")
+    compared(skipped_shadow_failed=1)
+with proxy(comparing, **sinks, SERVICE_A="http://127.0.0.1:1") as call:
+    assert call()[0] == 502
+    compared(skipped_primary_failed=1)
+with proxy(comparing, **sinks) as call:
+    try:
+        call("/truncated")
+    except http.client.IncompleteRead:
+        pass
+    eventually(lambda: sum(comparison_exports()[1].values()) == 1)
+    assert {key[2] for key in comparison_exports()[1]} == {"skipped"}
+# /slow delays only B, so the client must not wait for the comparison.
+for limit, reason in (("MAX_SHADOWS", "shadow_capacity"), ("MAX_COMPARISONS", "comparison_capacity")):
+    with proxy(comparing, **sinks, **{limit: "1"}) as call:
+        start = time.monotonic()
+        assert call("/slow")[1] == b"A"
+        assert time.monotonic() - start < .7
+        assert call("/same")[0] == 200
+        compared(**{"mismatch_body": 1, "skipped_" + reason: 1})
+        mirrored = sum(n == "B" and p == "/same" for n, p, *_ in events)
+        assert mirrored == (limit == "MAX_COMPARISONS")
+        # Both permits are free again.
+        assert call("/same")[0] == 200
+        compared(**{"mismatch_body": 1, "skipped_" + reason: 1, "match_none": 1})
+print("PASS comparison limits, upstream failures, client latency and permit release")
+
+with proxy({**comparing, "capture": True}, **sinks, CAPTURE_URL=collector+"/fixtures") as call:
+    assert call("/body")[1] == replies["A", "/body"][2]
+    eventually(lambda: any(p == "/fixtures" for _, p, *_ in events))
+    fixture = next(json.loads(d) for _, p, _, d in events if p == "/fixtures")
+    assert base64.b64decode(fixture["response_base64"]) == replies["A", "/body"][2]
+    events[:] = [e for e in events if e[1] != "/fixtures"]
+    eventually(lambda: [e["request_id"] for e in comparison_exports()[0]] == [fixture["request_id"]])
+print("PASS comparison alongside capture, joined by request ID")
