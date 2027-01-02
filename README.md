@@ -29,6 +29,7 @@ cargo build --locked
 SERVICE_A=http://localhost:5000 SERVICE_B=http://localhost:6000 target/debug/switchyard-proxy
 # In another terminal, launch independent dummy servers and proxy processes
 python3 tests/e2e.py
+python3 tests/replay.py
 ```
 
 SERVICE_A and SERVICE_B must be HTTP(S) origins without credentials or paths. LISTEN defaults to 0.0.0.0:8080. Place this reverse proxy behind a trusted TLS ingress. Only expose it to intended clients. The proxy forwards credentials to either configured service, including mirrors. Isolate shadow destinations, disable downstream side effects and use test credentials. SHADOW_WRITES=true permits all methods on shadow-enabled routes. A copied request carries X-Switchyard-Shadow: 1.
@@ -94,7 +95,7 @@ Set FLUENT_BIT_URL to a Fluent Bit HTTP input URL (including its tag path). Set 
 
 For fixture recording, configure CAPTURE_URL to a trusted external HTTP JSON receiver AND set capture to true in selected policies. This is application-level reverse proxy recording after ingress TLS termination. No certificate interception is required. Only completed primary exchanges within MAX_BODY_BYTES per body are eligible. No local spool or persistent volume. Store records off-cluster via the receiver, with encryption, retention limits and restricted access.
 
-**Sensitive data**. The fixture contains the raw path and query, method, request and response media types, status, upstream and both bodies as Base64. Base64 provides no secrecy. Cookies and authorization headers are omitted. Tokens or personal information inside URLs or bodies remain intact. Enable only on approved routes with sanitized data. Use HTTPS and restrict egress. Never replay unsafe methods into live systems. Replay against an isolated service with fresh credentials, comparing the recorded status and decoded response. See tests/e2e.py for a working example.
+**Sensitive data**. The fixture contains the raw path and query, method, request and response media types, status, upstream and both bodies as Base64. Base64 provides no secrecy. Cookies and authorization headers are never recorded. No other header is either, apart from the content type and encoding, unless you name it in CAPTURE_HEADERS, for example `CAPTURE_HEADERS='["accept-language","location"]'`. Tokens or personal information inside URLs or bodies remain intact. Enable only on approved routes with sanitized data. Use HTTPS and restrict egress. Never replay unsafe methods into live systems. Replay against an isolated service with fresh credentials, comparing the recorded status and decoded response. `switchyard-replay` does this, see [Record and replay](#record-and-replay).
 
 MAX_CAPTURES (16) limits concurrent recording streams. MAX_EXPORTS (32) limits concurrent HTTP deliveries with a three-second timeout. Delivery is best effort. Saturation, shutdown, disconnection, oversized responses or receiver errors can lose records. Capacity-plan memory for buffered requests, shadow copies, recordings and encoded exports. Monitor receiver health and stderr.
 
@@ -177,7 +178,7 @@ export LOG_FIELDS='{"status":"http_code","duration_ms":"latency","upstream":"var
 export CAPTURE_FIELDS='{"status":"code","method":"verb","response_base64":"result"}'
 ```
 
-Field maps are global allowlists from canonical keys to unique output names. Unset means all fields. LOG_FIELDS accepts route, upstream, shadow, status, duration_ms. CAPTURE_FIELDS accepts version, upstream, method, target, request_type, request_base64, status, response_type, response_base64. Omitted keys are never sent. This controls top-level fields, not redaction inside encoded bodies. Avoid indexing raw bodies in Elasticsearch. Send full fixtures to restricted object storage via a receiver if replay is required.
+Field maps are global allowlists from canonical keys to unique output names. Unset means all fields. LOG_FIELDS accepts route, upstream, shadow, status, duration_ms. CAPTURE_FIELDS accepts request_id, hop, version, upstream, method, target, request_type, request_encoding, request_headers, request_base64, status, response_type, response_encoding, response_headers, response_base64, recorded_at_us. `switchyard-replay` needs them all under their own names. Omitted keys are never sent. This controls top-level fields, not redaction inside encoded bodies. Avoid indexing raw bodies in Elasticsearch. Send full fixtures to restricted object storage via a receiver if replay is required.
 
 ## Capture both sides of a dependency
 
@@ -202,6 +203,53 @@ Use distinct Kubernetes names, selectors and HPA targets for each copy. Point ch
 The edge replaces X-Request-ID with a random ID. Checkout must propagate that header on outbound calls. Enable TRUST_REQUEST_ID only on private hops restricted to trusted callers. An absent or invalid ID creates a new one. Keep request_id and hop in CAPTURE_FIELDS. LOG_FIELDS also supports hop. IDs never become metric labels.
 
 Group fixtures by request_id, replay the edge request against isolated checkout-next, and stub tax using the matching inner method, target, request and recorded response. For complete pairs record both hops at 100 percent in a controlled test window. Independent failure filters can omit successful dependency calls even when checkout fails. Delivery is best effort. Repeated indistinguishable calls and concurrent retries need application-level ordering information. Isolate shadow workloads so they cannot trigger real dependency writes.
+
+## Record and replay
+
+Check a new service against real traffic before it goes live. [docs/record-replay/index.html](docs/record-replay/index.html) explains the idea and the migration steps as an animated presentation. Download it and open it in a browser.
+
+`switchyard-replay` has two commands. `record` stores what the proxies send to CAPTURE_URL. `run` sends the recorded requests to a new service, answers its upstream calls from the recordings, and compares the results with what the old service did. It covers HTTP only, not databases or queues.
+
+**1. Record.** Set up the edge and dependency proxies as in [Capture both sides of a dependency](#capture-both-sides-of-a-dependency), with this receiver as CAPTURE_URL on both:
+
+```sh
+cargo build --locked
+target/debug/switchyard-replay record --out recordings.jsonl --redact email,phone
+```
+
+`--redact` replaces the values of these names in JSON bodies, form bodies and query strings, at any depth. Within one `record` process equal values get equal tokens, so they still match between the request and the upstream call. With `--redact`, a recording whose body is neither JSON nor a form is refused, because it cannot be checked. Number tokens have nine digits, so that they fit in 32 bits. Two different numbers can rarely get the same one. Paths, recorded headers and personal data under other names are kept, so review the file before you share it. The receiver has no authentication. It listens on 127.0.0.1:7070 unless you set `--listen`, so keep it on a private network. Do not name headers that carry keys or tokens in CAPTURE_HEADERS.
+
+**2. Replay.** Start the new service with its upstream URLs pointing at addresses of your choice, here `TAX_URL=http://127.0.0.1:9001`. Then run:
+
+```sh
+target/debug/switchyard-replay run --recordings recordings.jsonl \
+  --target http://127.0.0.1:6000 --upstream tax=127.0.0.1:9001
+```
+
+`tax` is the PROXY_NAME of the dependency proxy. The command listens on that address in place of the real API. It exits with 0 when everything matches, 1 on differences and 2 when it could not start, so it works in CI. Similar failures are shown once:
+
+```text
+FAIL 2 x GET
+     body at /total
+     for example /cart/7, request ID 7f3a
+40 passed, 2 failed
+```
+
+It compares the status, the media type, the body (by the rules in [Compare responses](#compare-responses)) and any response headers named in CAPTURE_HEADERS. Upstream calls must match in method, path, query parameters, media type, body and the request headers named in CAPTURE_HEADERS of their proxy. It reports calls that are missing, unexpected or changed, but not a different order. Requests run one at a time, so this is not a load test. The whole file is held in memory, so record a short window rather than days of traffic.
+
+Only GET, HEAD and OPTIONS are sent unless you add `--allow-writes`. Never point `--target` at a live system. Credentials are not recorded, so add test ones with `--header 'Authorization: Bearer test'`. See `switchyard-replay --help` for the other options.
+
+**3. Accept differences.** First replay against the old service too. A field that differs there changes on every run or depends on stored data, so the new service cannot match it either. List such fields in a file for `--rules`, with a reason, and have a person review changes to it:
+
+```json
+[{"hop":"edge","path":"/checkout","ignore":["/updated_at"],"reason":"Generated on each request"}]
+```
+
+`path` covers everything below it and `*` matches one segment. An ignored field can hide a real bug, so keep the list short.
+
+**4. Investigate.** `--report report.json` lists each failure by request ID for a script or an AI assistant. It leaves response bodies out unless you add `--include-bodies`. Let the assistant fix the service, not the rules or the recordings.
+
+Recording is best effort, so a lost upstream recording shows up as an unexpected call. If the new service passes on X-Request-ID, late upstream calls are matched to the right request. Without it, a late call counts towards the request running at that moment. Calls made before the first request, such as startup checks, are counted in the output but do not fail the run.
 
 ## Tell migrations apart
 

@@ -35,8 +35,8 @@ jobs:
       - run: rustup toolchain install 1.95 --profile minimal
       - run: cargo +1.95 test --locked
       - run: cargo llvm-cov --locked --lib --fail-under-lines 95
-      - run: cargo +stable build --locked && python3 tests/e2e.py
-      - run: cargo +1.95 build --locked && python3 tests/e2e.py
+      - run: cargo +stable build --locked && python3 tests/e2e.py && python3 tests/replay.py
+      - run: cargo +1.95 build --locked && python3 tests/e2e.py && python3 tests/replay.py
   mutants:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -47,7 +47,7 @@ jobs:
       - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd
         with:
           tool: cargo-mutants
-      - run: cargo mutants --file src/lib.rs --file src/compare.rs --timeout 60 -- --lib
+      - run: cargo mutants --file src/lib.rs --file src/compare.rs --file src/redact.rs --file src/replay.rs --timeout 60 -- --lib
   container:
     runs-on: ubuntu-24.04
     timeout-minutes: 30

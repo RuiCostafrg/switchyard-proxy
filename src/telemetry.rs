@@ -426,6 +426,7 @@ pub struct Export {
     access_fields: Fields,
     mismatch_fields: Fields,
     capture_fields: Arc<Fields>,
+    capture_headers: Arc<Vec<String>>,
     offload_captures: bool,
     client: Client,
     metrics: Option<Url>,
@@ -525,8 +526,14 @@ impl Export {
                     "status",
                     "response_type",
                     "response_base64",
+                    "recorded_at_us",
+                    "request_encoding",
+                    "response_encoding",
+                    "request_headers",
+                    "response_headers",
                 ],
             )),
+            capture_headers: Arc::new(header_names(&setting("CAPTURE_HEADERS", "[]"))),
             client,
             metrics,
             logs,
@@ -794,6 +801,47 @@ impl Export {
     }
 }
 
+/// Header names to record. Credentials are refused, so a typo in a deployment
+/// cannot start storing them.
+fn header_names(raw: &str) -> Vec<String> {
+    let names: Vec<String> =
+        serde_json::from_str(raw).expect("CAPTURE_HEADERS must be a JSON array of names");
+    let names: std::collections::BTreeSet<String> = names
+        .into_iter()
+        .map(|name| {
+            let name = name
+                .parse::<axum::http::HeaderName>()
+                .expect("invalid name in CAPTURE_HEADERS");
+            assert!(
+                ![
+                    "authorization",
+                    "proxy-authorization",
+                    "cookie",
+                    "set-cookie"
+                ]
+                .contains(&name.as_str()),
+                "CAPTURE_HEADERS cannot include {name}"
+            );
+            name.to_string()
+        })
+        .collect();
+    names.into_iter().collect()
+}
+
+/// Selected headers as `[name, value]` pairs, which keeps repeated headers.
+/// A missing header has a null value, so replay notices when one is added.
+fn selected(names: &[String], headers: &HeaderMap) -> Value {
+    names
+        .iter()
+        .flat_map(|name| {
+            let values = headers.get_all(name).iter();
+            let pairs = values.map(|v| json!([name, String::from_utf8_lossy(v.as_bytes())]));
+            let absent = (!headers.contains_key(name)).then(|| json!([name, null]));
+            pairs.chain(absent).collect::<Vec<_>>()
+        })
+        .collect()
+}
+
 // Keep only replay metadata while the response streams. A parsed header
 // value can share the entire request buffer, so copy the content type.
 pub(super) struct RecordedRequest {
@@ -801,22 +849,30 @@ pub(super) struct RecordedRequest {
     target: String,
     request_id: axum::http::HeaderValue,
     request_type: Option<String>,
+    request_encoding: Option<String>,
+    headers: Value,
+    received_us: u64,
     body: Bytes,
 }
 
-impl From<Call> for RecordedRequest {
-    fn from(mut call: Call) -> Self {
-        Self {
+impl Export {
+    pub fn recorded(&self, mut call: Call) -> RecordedRequest {
+        RecordedRequest {
+            headers: selected(&self.capture_headers, &call.headers),
+            request_type: text(&call.headers, "content-type").map(str::to_owned),
+            request_encoding: text(&call.headers, "content-encoding").map(str::to_owned),
+            received_us: call
+                .received
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_micros() as u64,
             method: call.method,
             target: call.target,
             request_id: call.headers.remove("x-request-id").unwrap(),
-            request_type: content_type(&call.headers).map(str::to_owned),
             body: call.body,
         }
     }
-}
 
-impl Export {
     pub fn captures_request_body(&self) -> bool {
         self.capture_fields.includes("request_base64")
     }
@@ -841,11 +897,14 @@ impl Export {
         self.post_payload(&self.capture, self.capture_slots.as_ref(), || {
             let fields = self.capture_fields.clone();
             let hop = self.hop.clone();
+            let names = self.capture_headers.clone();
             let encode = move || fields.apply(json!({
                 "request_id":call.request_id.to_str().unwrap(),"hop":hop,"version":1,"upstream":(["A","B"][index]),"method":call.method.as_str(),
                 "target":call.target,"request_type":call.request_type,
                 "request_base64":keep_request.then(|| STANDARD.encode(&call.body)),"status":status.as_u16(),
-                "response_type":content_type(&headers),"response_base64":fields.includes("response_base64").then(|| STANDARD.encode(body))
+                "recorded_at_us":call.received_us,"request_encoding":call.request_encoding,"request_headers":call.headers,
+                "response_encoding":text(&headers, "content-encoding"),"response_headers":selected(&names, &headers),
+                "response_type":text(&headers, "content-type"),"response_base64":fields.includes("response_base64").then(|| STANDARD.encode(body))
             }));
             if offload {
                 Payload::LargeCapture(Box::new(encode))
@@ -855,8 +914,8 @@ impl Export {
         });
     }
 }
-fn content_type(headers: &HeaderMap) -> Option<&str> {
-    headers.get("content-type").and_then(|v| v.to_str().ok())
+fn text<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|v| v.to_str().ok())
 }
 
 pub fn capture_stream(
@@ -871,7 +930,7 @@ pub fn capture_stream(
     if !app.export.captures_request_body() {
         call.body = Bytes::new();
     }
-    let call = RecordedRequest::from(call);
+    let call = app.export.recorded(call);
     let keep_response = fields.includes("response_base64");
     // Hyper can stop polling as soon as the declared byte count is sent.
     // Use the decoded body size hint (zero for HEAD), not the raw header.
@@ -921,6 +980,27 @@ pub fn capture_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn capture_headers_normalize_names_and_keep_repeats() {
+        let names = header_names(r#"["X-Tag","Location","x-tag"]"#);
+        assert_eq!(names, ["location", "x-tag"]);
+        let mut headers = HeaderMap::new();
+        headers.append("x-tag", "1".parse().unwrap());
+        headers.append("x-tag", HeaderValue::from_bytes("é".as_bytes()).unwrap());
+        headers.append("x-other", "3".parse().unwrap());
+        assert_eq!(
+            selected(&names, &headers),
+            json!([["location", null], ["x-tag", "1"], ["x-tag", "é"]])
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "CAPTURE_HEADERS cannot include set-cookie")]
+    fn capture_headers_refuse_credentials() {
+        header_names(r#"["Set-Cookie"]"#);
+    }
 
     #[test]
     fn saturated_export_skips_payload_construction() {
