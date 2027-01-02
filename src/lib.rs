@@ -1,4 +1,6 @@
 pub mod compare;
+pub mod redact;
+pub mod replay;
 use compare::Compare;
 use serde::Deserialize;
 use std::sync::Arc;

@@ -32,7 +32,19 @@ pub enum Outcome {
     Skipped(&'static str),
 }
 
+/// True when `pattern` names `path` or something above it. `*` matches one segment.
+pub(crate) fn covers(pattern: &str, path: &str) -> bool {
+    let mut segments = path.split('/');
+    pattern
+        .split('/')
+        .all(|want| segments.next().is_some_and(|s| want == "*" || want == s))
+}
+
 impl Compare {
+    pub(crate) fn new(ignore: Vec<String>) -> Self {
+        Self { ignore }
+    }
+
     pub(crate) fn invalid(&self) -> bool {
         self.ignore.iter().any(|p| {
             // The empty pointer skips the whole body, leaving the status check.
@@ -132,13 +144,7 @@ impl Compare {
     }
 
     fn report(&self, path: &str, found: &mut Vec<String>) {
-        let ignored = self.ignore.iter().any(|pattern| {
-            let mut segments = path.split('/');
-            pattern
-                .split('/')
-                .all(|want| segments.next().is_some_and(|s| want == "*" || want == s))
-        });
-        if !ignored {
+        if !self.ignore.iter().any(|pattern| covers(pattern, path)) {
             found.push(path.to_owned());
         }
     }
@@ -166,7 +172,11 @@ fn integer(number: &serde_json::Number) -> Option<i128> {
     })
 }
 
-fn decode<'a>(body: &'a [u8], encoding: &str, limit: usize) -> Result<Cow<'a, [u8]>, &'static str> {
+pub(crate) fn decode<'a>(
+    body: &'a [u8],
+    encoding: &str,
+    limit: usize,
+) -> Result<Cow<'a, [u8]>, &'static str> {
     // HEAD and empty replies can name an encoding without having a body.
     if body.is_empty() || encoding.eq_ignore_ascii_case("identity") {
         return Ok(body.into());

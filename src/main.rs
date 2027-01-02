@@ -101,6 +101,7 @@ struct Call {
     target: String,
     headers: HeaderMap,
     body: Bytes,
+    received: std::time::SystemTime,
 }
 async fn send(
     app: &App,
@@ -143,6 +144,7 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Result<Response, St
         .requests
         .try_acquire()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let received = std::time::SystemTime::now();
     let (mut parts, body) = req.into_parts();
     if parts.method == "CONNECT"
         || parts.headers.contains_key("upgrade")
@@ -197,6 +199,7 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Result<Response, St
         target: parts.uri.path_and_query().unwrap().to_string(),
         headers: parts.headers,
         body,
+        received,
     };
     let capture = policy.capture && app.export.capture.is_some();
     let one_shot = app.release_upload_buffers
@@ -286,8 +289,9 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Result<Response, St
                 let _ = sender.send(Err("primary_failed"));
             }
             if capture {
+                let call = app.export.recorded(call);
                 app.export
-                    .record(call.into(), index, code, HeaderMap::new(), Vec::new());
+                    .record(call, index, code, HeaderMap::new(), Vec::new());
             }
             return Err(code);
         }
