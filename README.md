@@ -1,19 +1,130 @@
 # Switchyard Proxy
 
-An environment-configured Rust HTTP migration proxy for two interchangeable web APIs.
+A small HTTP proxy, written in Rust, for moving traffic from one version of an API (A) to another (B). It can:
 
-## Delivery plan
+- send a percentage of requests to B, per path;
+- copy requests to the other service without affecting the client;
+- compare both responses, count the results and log the differences;
+- export metrics over OTLP and logs to Fluent Bit;
+- record exchanges for replay tests.
 
-1. Routing policy, configuration validation and CI gates.
-2. HTTP forwarding and bounded shadow traffic with live dummy services.
-3. Migration metrics, structured logging and opt-in external test fixtures.
-4. Container, Kubernetes deployment, rollout and reset tests.
+Everything is configured with environment variables. Treat it as experimental until you have tested it against your API.
 
-Each pull request includes reproducible evidence. Treat this as experimental until tested against your API.
+## Quick start
+
+Run the published image (Linux AMD64). A is the service that answers today, B is the new one:
+
+```sh
+docker run --rm -p 8080:8080 -p 8081:8081 \
+  --add-host=host.docker.internal:host-gateway \
+  -e SERVICE_A=http://host.docker.internal:5000 \
+  -e SERVICE_B=http://host.docker.internal:6000 \
+  -e HEALTH_LISTEN=0.0.0.0:8081 \
+  -e PROXY_NAME=catalog-migration \
+  -e ROUTES='[{"path":"/catalog","prefix":true,"policy":{"shadow":true,"compare":{}}}]' \
+  ghcr.io/ruicostafrg/switchyard-proxy@sha256:16483ed9a3b1d0d87d3c236eafb3241d42ca713b120a150cb417f71999490a67
+```
+
+```sh
+curl http://localhost:8080/catalog   # answered by A, copied to B and compared
+curl http://localhost:8081/readyz    # ok
+```
+
+Or build it from source:
+
+```sh
+cargo build --locked
+SERVICE_A=http://localhost:5000 SERVICE_B=http://localhost:6000 target/debug/switchyard-proxy
+python3 tests/e2e.py   # live tests, they start their own dummy services
+```
+
+A typical migration:
+
+1. **Compare.** Turn on `shadow` and `compare` for read paths. A still answers every client. Fix B, or ignore fields that always change, until mismatches stop.
+2. **Shift.** Raise `b_percent` in steps, for example 5, 25, 50, and watch errors and latency for both services.
+3. **Finish.** Set `b_percent` to 100, then remove the proxy. To go back at any point, set it to 0.
+
+Changes take effect on restart. See [Docker and Kubernetes](#docker-and-kubernetes) for a rollout.
+
+## Ports
+
+| Port | Setting | Purpose |
+| --- | --- | --- |
+| 8080 | LISTEN | Client traffic. Every path is forwarded. |
+| 8081 | HEALTH_LISTEN | `/livez` and `/readyz`. Off until you set it, and you choose the port. |
+
+Both speak plain HTTP. Place the proxy behind a trusted TLS ingress, expose only 8080 to it, and keep the health port inside the cluster. The proxy pushes its metrics and logs, so there is no metrics port to scrape.
+
+## Configuration
+
+Only SERVICE_A and SERVICE_B are required. An invalid value stops the proxy at startup. Leave an optional setting unset instead of empty. Booleans are `true` or `false`, and numbers are positive integers unless noted.
+
+### Traffic
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| SERVICE_A | required | Origin of the current service, such as `http://legacy:8080`. HTTP or HTTPS, without credentials or a path. |
+| SERVICE_B | required | Origin of the new service, in the same form. |
+| DEFAULT_POLICY | `{}` | Policy for requests that match no route. See [Routing](#routing). |
+| ROUTES | `[]` | Rules per path and method. See [Routing](#routing). |
+| SHADOW_WRITES | false | Also copy POST, PUT, PATCH, DELETE and other methods on routes with `shadow`. See [Keep writes safe](#keep-writes-safe). |
+| LISTEN | `0.0.0.0:8080` | Address for client traffic. |
+| HEALTH_LISTEN | unset | Address for the [health endpoints](#health-endpoints), such as `0.0.0.0:8081`. Unset serves none. |
+| PROXY_NAME | `edge` | Name of this proxy in metrics, logs and recordings (`hop`). See [Tell migrations apart](#tell-migrations-apart). |
+| TRUST_REQUEST_ID | false | Keep a valid incoming X-Request-ID instead of replacing it. Only for private callers you trust. |
+
+### Timeouts and limits
+
+Limits apply to each replica.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| TIMEOUT_MS | 10000 | Upstream deadline, including the response transfer. |
+| SHADOW_TIMEOUT_MS | TIMEOUT_MS | Deadline for copied requests only, covering connection, headers and body. |
+| UPLOAD_TIMEOUT_MS | unset | Deadline for reading the whole request body. Progress does not reset it. Expiry returns 408 without forwarding, so allow for slow clients. |
+| MAX_BODY_BYTES | 1048576 | Largest request body, excess returns 413. Also the largest body that is compared or recorded. |
+| MAX_REQUESTS | 64 | Requests handled at once, up to the upstream headers. Excess returns 503. |
+| MAX_SHADOWS | 16 | Copies in flight. Excess copies are dropped. |
+| MAX_COMPARISONS | 16 | Comparisons in flight. Excess ones are skipped and counted. |
+| MAX_CAPTURES | 16 | Responses being recorded at once. Excess ones are not recorded. |
+
+### Metrics, logs and recordings
+
+[Observability and replay](#observability-and-replay) explains these in detail.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| OTEL_EXPORTER_OTLP_ENDPOINT | unset | OTLP/HTTP base URL for metrics, such as `http://otel-collector:4318`. `/v1/metrics` is added. |
+| FLUENT_BIT_URL | unset | Fluent Bit HTTP input for access and mismatch logs, such as `http://fluent-bit:9880/switchyard`. Logs always go to stdout too. |
+| CAPTURE_URL | unset | HTTP receiver for recordings. Also needs `capture` in a policy. |
+| LOG_FIELDS | all | Choose and rename access log fields. See [Control indexing costs](#control-indexing-costs). |
+| MISMATCH_FIELDS | all but bodies | Choose and rename mismatch log fields. See [Compare responses](#compare-responses). |
+| CAPTURE_FIELDS | all | Choose and rename recording fields. |
+| MAX_EXPORTS | 32 | HTTP exports in flight, shared by all three receivers. Excess ones are dropped. |
+| MAX_OTLP_EXPORTS | unset | Lower limit for metrics, within MAX_EXPORTS. |
+| MAX_LOG_EXPORTS | unset | Lower limit for logs, within MAX_EXPORTS. |
+| MAX_CAPTURE_EXPORTS | unset | Lower limit for recordings, within MAX_EXPORTS. |
+| OTLP_BATCH_POINTS | unset | Send metrics in batches of up to this many points. |
+| OTLP_BATCH_MS | 50 | Longest wait before a partial metrics batch is sent. |
+| LOG_BATCH_RECORDS | unset | Send logs in JSON arrays of up to this many records. The receiver must split arrays. |
+| LOG_BATCH_MS | 50 | Longest wait before a partial log batch is sent. |
+| EXPORT_DRAIN_MS | unset | Extra time at shutdown to finish exports. |
+
+### Performance tuning
+
+Measure with your own traffic before changing these.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| ASYNC_STDOUT | false | Write stdout and stderr from separate threads, so a slow log reader cannot delay responses. Lines can be lost when their queue is full. |
+| DOWNSTREAM_TCP_NODELAY | false | Request TCP_NODELAY on client connections. Can speed up small streamed responses, and slow large transfers. |
+| UPSTREAM_MAX_IDLE_PER_HOST | client default | Idle connections kept per service for reuse. 0 disables reuse. |
+| RELEASE_UPLOAD_BUFFERS | false | Free an upload from memory once sent, unless a recording needs it. Those bodies cannot be resent, and peak memory or latency can rise. |
+| OFFLOAD_LARGE_CAPTURES | false | Encode recordings of 2 MiB or more on separate threads. |
 
 ## Routing
 
-Set DEFAULT_POLICY to a JSON object and ROUTES to a JSON array. First match wins, using the raw path without query. Prefix rules match whole segments. Each matching policy replaces the default in full. A missing field means zero or false. Restart or roll pods to apply changes.
+Set DEFAULT_POLICY to a JSON object and ROUTES to a JSON array. First match wins, using the raw path without query. Prefix rules match whole segments. Each matching policy replaces the default in full. Restart or roll pods to apply changes.
 
 ```sh
 export DEFAULT_POLICY='{"b_percent":10,"shadow":true}'
@@ -22,36 +133,93 @@ export ROUTES='[{"path":"/orders","method":"POST","policy":{}},{"path":"/orders"
 
 Zero serves A, 100 serves B, intermediate values sample each request independently. The service picked this way is the primary, and its response is always the one sent to the client. Shadow means copy to the other service. The copy never changes or replaces the client response, whether it matches or not. GET, HEAD and OPTIONS qualify by default. Never mirror to a production writer without isolating its side effects.
 
-## Run
+Each rule in ROUTES accepts:
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| path | required | Path to match. Starts with `/`, without a query. |
+| prefix | false | Also match everything below `path`. Then `path` must not end with `/`. |
+| method | any | Match only this HTTP method, for example `POST`. |
+| policy | required | What to do with the request. `{}` sends it to A only. |
+
+A policy, in a rule or in DEFAULT_POLICY, accepts:
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| b_percent | 0 | Share of requests answered by B, from 0 to 100. |
+| shadow | false | Copy requests to the other service. |
+| compare | off | [Compare](#compare-responses) both responses. Needs `shadow`. `{}` compares everything, `{"ignore":["/updated_at"]}` skips fields. |
+| capture | false | [Record](#observability-and-replay) exchanges to CAPTURE_URL. |
+| access | all | [Filter](#control-indexing-costs) access logs: `{"failures_only":true,"percent":10}`. |
+| recording | all | The same filter for recordings. |
+
+An unknown field or an invalid value stops the proxy at startup.
+
+### Keep writes safe
+
+Only GET, HEAD and OPTIONS are copied unless SHADOW_WRITES is true. A copied `POST /orders` could create a second order, so leave SHADOW_WRITES off when B writes to real systems. It applies to every route that has `shadow`. To be stricter, turn `shadow` on only for the paths you choose:
 
 ```sh
-cargo build --locked
-SERVICE_A=http://localhost:5000 SERVICE_B=http://localhost:6000 target/debug/switchyard-proxy
-# In another terminal, launch independent dummy servers and proxy processes
-python3 tests/e2e.py
+export DEFAULT_POLICY='{}'
+export ROUTES='[{"path":"/catalog","prefix":true,"policy":{"shadow":true,"compare":{}}}]'
 ```
 
-SERVICE_A and SERVICE_B must be HTTP(S) origins without credentials or paths. LISTEN defaults to 0.0.0.0:8080. Place this reverse proxy behind a trusted TLS ingress. Only expose it to intended clients. The proxy forwards credentials to either configured service, including mirrors. Isolate shadow destinations, disable downstream side effects and use test credentials. SHADOW_WRITES=true permits all methods on shadow-enabled routes. A copied request carries X-Switchyard-Shadow: 1.
+To copy everything except some paths, list those paths first with an empty policy:
 
-| Setting | Default | Meaning |
-| --- | ---: | --- |
-| DOWNSTREAM_TCP_NODELAY | false | Set to true to request TCP_NODELAY on accepted client connections. This can reduce delayed ACK stalls for small streamed responses. It can also increase packet counts and slow large transfers. Benchmark with your traffic before enabling it. |
-| UPSTREAM_MAX_IDLE_PER_HOST | unset | Optional non-negative cap on idle connections kept per upstream host for reuse. Unset keeps the client default. 0 disables idle upstream reuse. It does not limit active requests. |
-| TIMEOUT_MS | 10000 | Upstream deadline including response transfer |
-| SHADOW_TIMEOUT_MS | unset | Optional positive deadline in milliseconds for mirrors only, covering connection, headers and response body. Defaults to TIMEOUT_MS. |
-| UPLOAD_TIMEOUT_MS | unset | Optional positive deadline in milliseconds for reading the entire request body after headers. Progress does not reset it. Expiry returns 408 and frees the request slot without forwarding. Allow enough time for legitimate slow clients to upload the largest accepted body. |
-| RELEASE_UPLOAD_BUFFERS | false | Set to `true` to release buffered uploads after transmission while waiting for upstream headers. Applies to primary and shadow requests only when recording does not need the request body. Uploads are still buffered before forwarding. This disables replay for those bodies and can increase peak memory or latency. Measure with your workload before enabling. |
-| MAX_BODY_BYTES | 1048576 | Buffered request limit, excess returns 413 |
-| MAX_REQUESTS | 64 | Concurrent handlers through upstream headers, excess returns 503 |
-| MAX_SHADOWS | 16 | In-flight mirrors per replica, excess dropped |
-| MAX_COMPARISONS | 16 | In-flight response comparisons per replica, excess skipped |
-| HEALTH_LISTEN | unset | Optional address for the health endpoints, for example `0.0.0.0:8081`. Unset serves none. |
+```sh
+export DEFAULT_POLICY='{"shadow":true,"compare":{}}'
+export ROUTES='[{"path":"/orders","prefix":true,"policy":{}}]'
+```
+
+## Request handling
+
+The proxy forwards the method, path, query, body and headers, including credentials, to whichever service it calls. That includes copies, so isolate the service that receives them. It changes these headers:
+
+| Header | Change |
+| --- | --- |
+| Host | Becomes the host of SERVICE_A or SERVICE_B |
+| Forwarded, X-Forwarded-For, X-Forwarded-Host, X-Forwarded-Proto | Removed, so your services do not see the client address or original host |
+| X-Request-ID | Replaced with a random ID, unless TRUST_REQUEST_ID accepts the incoming one |
+| X-Switchyard-Shadow | `1` on copies, removed from everything else |
+
+These statuses can come from the proxy itself. Your services can return them too:
+
+| Status | Cause |
+| --- | --- |
+| 400 | CONNECT, a WebSocket or other upgrade, or a URL that needs normalization |
+| 408 | The upload took longer than UPLOAD_TIMEOUT_MS |
+| 413 | The request body is over MAX_BODY_BYTES |
+| 502 | The service could not be reached or its response failed |
+| 503 | MAX_REQUESTS requests are already in progress |
+| 504 | The service sent no headers within TIMEOUT_MS |
 
 A shorter shadow deadline frees a MAX_SHADOWS slot by abandoning a slow mirror. It can reduce completed mirrors and connection reuse. Timeout does not guarantee cancellation upstream or undo writes. Observations still report status at headers (504 on timeout before headers). A timeout while draining the body does not change that status.
 
-Responses stream to clients. No automatic failover or redirect following. A failed upstream returns 502, a timeout before headers returns 504. After headers a failed stream terminates. Use an ingress with client timeouts and connection limits. WebSockets, CONNECT, trailers, streaming uploads and URLs requiring normalization are unsupported. Rules use the encoded path and are not an authorization boundary.
+Responses stream to clients. No automatic failover or redirect following. After headers a failed stream terminates. Use an ingress with client timeouts and connection limits. WebSockets, CONNECT, trailers, streaming uploads and URLs requiring normalization are unsupported. Rules use the encoded path and are not an authorization boundary.
 
 `UPSTREAM_MAX_IDLE_PER_HOST` applies only to proxy-to-service clients, not telemetry exporters. It caps connections kept idle for reuse after responses finish; active concurrency is still governed by `MAX_REQUESTS`, so a burst can open more upstream connections while in flight and closes excess connections once they become idle. Later bursts above the cap must open new connections. Lower idle socket retention trades against connection setup on subsequent bursts. Measure against your upstream and traffic before enabling it; this setting targets socket retention, not request latency or process memory.
+
+## Health endpoints
+
+Set `HEALTH_LISTEN=0.0.0.0:8081` to serve Kubernetes probes on their own port. The proxy port keeps forwarding every path, including `/livez` and `/readyz`, to your services.
+
+| Path | Answer |
+| --- | --- |
+| /livez | 200 while the process can answer |
+| /readyz | 200 while the proxy accepts traffic, 503 once shutdown starts |
+
+Neither endpoint checks SERVICE_A or SERVICE_B. An upstream outage would otherwise restart the proxy or take every replica out of service at once. Keep this port inside the cluster.
+
+```yaml
+ports:
+  - name: health
+    containerPort: 8081
+readinessProbe:
+  httpGet: { path: /readyz, port: health }
+livenessProbe:
+  httpGet: { path: /livez, port: health }
+  timeoutSeconds: 3
+```
 
 ## Compare responses
 
@@ -70,7 +238,7 @@ Each mismatch writes one JSON event to stdout and, when FLUENT_BIT_URL is set, s
 {"event":"response_mismatch","hop":"edge","request_id":"6f1c...","route":"/catalog","method":"GET","path":"/catalog","primary":"A","shadow":"B","primary_status":200,"shadow_status":200,"body_match":false,"paths":["/price"],"paths_truncated":false}
 ```
 
-`paths` lists up to 20 differences. An empty string means the whole body. `body_match` is null when the statuses differ but the bodies could not be compared. MISMATCH_FIELDS selects and renames fields like LOG_FIELDS. The query string and body values are left out, but `path` and JSON key names can still be sensitive. To send the bodies as received, name `primary_base64` and `shadow_base64` in MISMATCH_FIELDS. They can contain personal data and make events large, and they are null for a body over MAX_BODY_BYTES.
+`paths` lists up to 20 differences. An empty string means the whole body. `body_match` is null when the statuses differ but the bodies could not be compared. MISMATCH_FIELDS selects and renames the fields shown above, like LOG_FIELDS. Only the fields you name are sent, so leave out `path` if your URLs hold personal data. The query string and body values are left out, but `path` and JSON key names can still be sensitive. To send the bodies as received, name `primary_base64` and `shadow_base64` in MISMATCH_FIELDS. They can contain personal data and make events large, and they are null for a body over MAX_BODY_BYTES.
 
 With OTEL_EXPORTER_OTLP_ENDPOINT set, the delta counter `switchyard.comparisons` adds one point per comparison with the labels `hop`, `route`, `primary`, `result` and `reason`:
 
@@ -86,7 +254,13 @@ The client never waits for the shadow or the comparison. Each comparison buffers
 
 ## Observability and replay
 
-JSON access events go to stdout synchronously by default. A slow reader can delay responses.
+Each call to a service, including copies, writes one JSON access event to stdout:
+
+```json
+{"hop":"edge","route":"/catalog","upstream":"A","shadow":false,"status":200,"duration_ms":12.4}
+```
+
+`route` is the `path` of the matching rule, or `default`. `duration_ms` is the time to the service's response headers. Writes are synchronous by default, so a slow reader can delay responses.
 
 By default, exporter diagnostics also write synchronously to stderr. Set `ASYNC_STDOUT=true` to isolate both access logs and exporter diagnostics from slow readers. Each stream has its own writer thread and FIFO queue of 256 waiting lines. A full queue silently drops new lines for that stream. A write error disables that writer until restart. This can hide exporter failures. After HTTP shutdown and any configured export drain, both writers share one second to drain, then remaining lines may be lost. These drops do not suppress Fluent Bit delivery.
 
@@ -120,33 +294,9 @@ Set `MAX_CAPTURE_EXPORTS` to a positive integer below `MAX_EXPORTS` to limit con
 
 Set `OFFLOAD_LARGE_CAPTURES=true` to move Base64 encoding and JSON serialization to Tokio’s blocking pool when selected request and response bodies total at least 2 MiB. The default is false. This can reduce delays for other requests while a large capture finishes, but delivery can take longer. Each job holds a MAX_EXPORTS slot from admission through delivery. Preparation time is outside the three-second HTTP timeout. Concurrent encoders can increase CPU and memory use.
 
-## Health endpoints
-
-Set `HEALTH_LISTEN=0.0.0.0:8081` to serve Kubernetes probes on their own port. The proxy port keeps forwarding every path, including `/livez` and `/readyz`, to your services.
-
-| Path | Answer |
-| --- | --- |
-| /livez | 200 while the process can answer |
-| /readyz | 200 while the proxy accepts traffic, 503 once shutdown starts |
-
-Neither endpoint checks SERVICE_A or SERVICE_B. An upstream outage would otherwise restart the proxy or take every replica out of service at once. Keep this port inside the cluster.
-
-```yaml
-ports:
-  - name: health
-    containerPort: 8081
-readinessProbe:
-  httpGet: { path: /readyz, port: health }
-livenessProbe:
-  httpGet: { path: /livez, port: health }
-  timeoutSeconds: 3
-```
-
 ## Docker and Kubernetes
 
 ```sh
-docker pull ghcr.io/ruicostafrg/switchyard-proxy@sha256:16483ed9a3b1d0d87d3c236eafb3241d42ca713b120a150cb417f71999490a67
-
 # Build and test locally
 docker build -t switchyard:ci .
 bash tests/container.sh   # Linux host network, ports 19080 to 19082
@@ -177,7 +327,7 @@ export LOG_FIELDS='{"status":"http_code","duration_ms":"latency","upstream":"var
 export CAPTURE_FIELDS='{"status":"code","method":"verb","response_base64":"result"}'
 ```
 
-Field maps are global allowlists from canonical keys to unique output names. Unset means all fields. LOG_FIELDS accepts route, upstream, shadow, status, duration_ms. CAPTURE_FIELDS accepts version, upstream, method, target, request_type, request_base64, status, response_type, response_base64. Omitted keys are never sent. This controls top-level fields, not redaction inside encoded bodies. Avoid indexing raw bodies in Elasticsearch. Send full fixtures to restricted object storage via a receiver if replay is required.
+Field maps are global allowlists from canonical keys to unique output names. Unset means all fields. LOG_FIELDS accepts hop, route, upstream, shadow, status, duration_ms. CAPTURE_FIELDS accepts request_id, hop, version, upstream, method, target, request_type, request_base64, status, response_type, response_base64. Omitted keys are never sent. This controls top-level fields, not redaction inside encoded bodies. Avoid indexing raw bodies in Elasticsearch. Send full fixtures to restricted object storage via a receiver if replay is required.
 
 ## Capture both sides of a dependency
 
