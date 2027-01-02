@@ -26,7 +26,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: proxy
-          image: ghcr.io/ruicostafrg/switchyard-proxy@sha256:9fd65c22add6936746a2fa720ee799cd13e50256e94c211eda34ca59c36c8c16
+          image: ghcr.io/ruicostafrg/switchyard-proxy@sha256:16483ed9a3b1d0d87d3c236eafb3241d42ca713b120a150cb417f71999490a67
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -35,12 +35,17 @@ spec:
           ports:
             - name: http
               containerPort: 8080
+            - name: health
+              containerPort: 8081
           readinessProbe:
-            tcpSocket:
-              port: http
+            httpGet:
+              path: /readyz
+              port: health
           livenessProbe:
-            tcpSocket:
-              port: http
+            httpGet:
+              path: /livez
+              port: health
+            timeoutSeconds: 3
           resources:
             requests:
               cpu: 100m
@@ -48,6 +53,8 @@ spec:
             limits:
               memory: 512Mi
           env:
+            - name: HEALTH_LISTEN
+              value: 0.0.0.0:8081
             - name: SERVICE_A
               value: http://legacy:8080
             - name: SERVICE_B
