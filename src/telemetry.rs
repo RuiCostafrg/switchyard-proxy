@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use std::io::Write;
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::time::{SystemTime, UNIX_EPOCH};
+use switchyard_proxy::compare::Reply;
 use tokio::sync::{Notify, OwnedSemaphorePermit, mpsc};
 
 #[derive(Default)]
@@ -181,11 +182,30 @@ fn spawn_delivery(
     });
 }
 
-fn metric_payload(points: Vec<Value>) -> Value {
-    json!({"resourceMetrics":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"switchyard-proxy"}}]},"scopeMetrics":[{"metrics":[{"name":"switchyard.upstream.duration","unit":"ms","histogram":{"aggregationTemporality":1,"dataPoints":points}}]}]}]})
+fn metric_payload(durations: Vec<Value>, comparisons: Vec<Value>) -> Value {
+    let mut metrics = Vec::new();
+    if !durations.is_empty() {
+        metrics.push(json!({"name":"switchyard.upstream.duration","unit":"ms","histogram":{"aggregationTemporality":1,"dataPoints":durations}}));
+    }
+    if !comparisons.is_empty() {
+        metrics.push(json!({"name":"switchyard.comparisons","sum":{"aggregationTemporality":1,"isMonotonic":true,"dataPoints":comparisons}}));
+    }
+    json!({"resourceMetrics":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"switchyard-proxy"}}]},"scopeMetrics":[{"metrics":metrics}]}]})
+}
+
+fn count_point(attributes: &Value, start_ns: &Value, end_ns: &Value, count: &Value) -> Value {
+    json!({"attributes":attributes,"startTimeUnixNano":start_ns,"timeUnixNano":end_ns,"asInt":count})
+}
+
+fn string_attributes<const N: usize>(pairs: [(&str, String); N]) -> Vec<Value> {
+    pairs
+        .into_iter()
+        .map(|(k, v)| json!({"key":k,"value":{"stringValue":v}}))
+        .collect()
 }
 
 struct QueuedPoint {
+    comparison: bool,
     attributes: Vec<Value>,
     sum: f64,
 }
@@ -308,9 +328,21 @@ fn metric_encoder() -> impl FnMut(Vec<QueuedPoint>) -> Value {
     move |batch| {
         let now = origin.saturating_add(started.elapsed().as_nanos());
         let end = now.max(start.saturating_add(1));
-        let points = aggregate_points(batch, start, end);
+        let (comparisons, durations) = batch.into_iter().partition(|p| p.comparison);
+        let durations = aggregate_points(durations, start, end);
+        let comparisons = aggregate_points(comparisons, start, end)
+            .iter()
+            .map(|p| {
+                count_point(
+                    &p["attributes"],
+                    &p["startTimeUnixNano"],
+                    &p["timeUnixNano"],
+                    &p["count"],
+                )
+            })
+            .collect();
         start = end;
-        metric_payload(points)
+        metric_payload(durations, comparisons)
     }
 }
 
@@ -392,6 +424,7 @@ pub struct Export {
     writers: Option<Writers>,
     hop: String,
     access_fields: Fields,
+    mismatch_fields: Fields,
     capture_fields: Arc<Fields>,
     offload_captures: bool,
     client: Client,
@@ -453,6 +486,26 @@ impl Export {
                     "status",
                     "duration_ms",
                     "hop",
+                ],
+            ),
+            mismatch_fields: Fields::read(
+                "MISMATCH_FIELDS",
+                &[
+                    "event",
+                    "hop",
+                    "request_id",
+                    "route",
+                    "method",
+                    "path",
+                    "primary",
+                    "shadow",
+                    "primary_status",
+                    "shadow_status",
+                    "body_match",
+                    "paths",
+                    "paths_truncated",
+                    "primary_base64",
+                    "shadow_base64",
                 ],
             ),
             offload_captures: setting("OFFLOAD_LARGE_CAPTURES", "false")
@@ -589,34 +642,121 @@ impl Export {
         let service = ["A", "B"][index];
         let event = json!({"hop":self.hop,"route":route,"upstream":service,"shadow":shadow,"status":status,"duration_ms":ms});
         if access.allows(status, rand::random_range(0..100)) {
-            let event = self.access_fields.apply(event);
-            if let Some(writers) = &self.writers {
-                // Drop the newest stdout line on saturation or disconnection.
-                let _ = writers.stdout.try_send(format!("{event}\n"));
-            } else {
-                println!("{event}");
-            }
-            self.post_log(&self.logs, || event);
+            self.log(self.access_fields.apply(event));
         }
         if self.metrics.is_none() {
             return;
         }
         if let Some(batcher) = &self.metrics_batcher {
-            let stderr = self.writers.as_ref().map(|w| &w.stderr);
-            let Some(permit) = batcher.reserve() else {
-                diagnostic(stderr, "export capacity exhausted\n");
-                return;
-            };
-            let point = QueuedPoint {
+            self.queue_point(batcher, || QueuedPoint {
+                comparison: false,
                 attributes: self.metric_attributes(route, service, shadow, status),
                 sum: ms,
-            };
-            drop(permit.send((tokio::time::Instant::now(), point)));
+            });
             return;
         }
         self.post_metrics(&self.metrics, || {
             let point = self.metric_point(route, service, shadow, status, start, ms);
-            metric_payload(vec![point])
+            metric_payload(vec![point], Vec::new())
+        });
+    }
+
+    fn log(&self, event: Value) {
+        if let Some(writers) = &self.writers {
+            // Drop the newest stdout line on saturation or disconnection.
+            let _ = writers.stdout.try_send(format!("{event}\n"));
+        } else {
+            println!("{event}");
+        }
+        self.post_log(&self.logs, || event);
+    }
+
+    fn queue_point(&self, batcher: &Batcher<QueuedPoint>, build: impl FnOnce() -> QueuedPoint) {
+        let Some(permit) = batcher.reserve() else {
+            let stderr = self.writers.as_ref().map(|w| &w.stderr);
+            diagnostic(stderr, "export capacity exhausted\n");
+            return;
+        };
+        drop(permit.send((tokio::time::Instant::now(), build())));
+    }
+
+    /// Count a comparison and log it when the responses differ.
+    pub fn compared(
+        &self,
+        exchange: &comparison::Exchange,
+        outcome: &Outcome,
+        replies: Option<(&Reply, &Reply)>,
+    ) {
+        let primary = ["A", "B"][exchange.primary];
+        let (result, reason) = match outcome {
+            Outcome::Match => ("match", "none"),
+            Outcome::Skipped(reason) => ("skipped", *reason),
+            Outcome::Mismatch { body_match, .. } => {
+                let same_status = replies.is_some_and(|(a, b)| a.status == b.status);
+                let reason = match (same_status, body_match) {
+                    (true, _) => "body",
+                    (false, Some(false)) => "status_and_body",
+                    (false, _) => "status",
+                };
+                ("mismatch", reason)
+            }
+        };
+        if let (
+            Outcome::Mismatch {
+                body_match,
+                paths,
+                truncated,
+            },
+            Some((a, b)),
+        ) = (outcome, replies)
+        {
+            let mut event = json!({
+                "event":"response_mismatch","hop":self.hop,"request_id":exchange.request_id,
+                "route":exchange.route,"method":exchange.method,"path":exchange.path,
+                "primary":primary,"shadow":(["B","A"][exchange.primary]),
+                "primary_status":a.status,"shadow_status":b.status,
+                "body_match":body_match,"paths":paths,"paths_truncated":truncated
+            });
+            // Bodies can hold personal data. Send them only when named.
+            for (key, reply) in [("primary_base64", a), ("shadow_base64", b)] {
+                if self.mismatch_fields.0.is_some() && self.mismatch_fields.includes(key) {
+                    event[key] = json!(reply.body.as_ref().map(|body| STANDARD.encode(body)));
+                }
+            }
+            self.log(self.mismatch_fields.apply(event));
+        }
+        if self.metrics.is_none() {
+            return;
+        }
+        let attributes = || {
+            string_attributes([
+                ("hop", self.hop.clone()),
+                ("route", exchange.route.clone()),
+                ("primary", primary.to_owned()),
+                ("result", result.to_owned()),
+                ("reason", reason.to_owned()),
+            ])
+        };
+        if let Some(batcher) = &self.metrics_batcher {
+            self.queue_point(batcher, || QueuedPoint {
+                comparison: true,
+                attributes: attributes(),
+                sum: 0.,
+            });
+            return;
+        }
+        self.post_metrics(&self.metrics, || {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let point = count_point(
+                &json!(attributes()),
+                &json!(now.saturating_sub(1).to_string()),
+                &json!(now.to_string()),
+                &json!("1"),
+            );
+            metric_payload(Vec::new(), vec![point])
         });
     }
 
@@ -627,16 +767,13 @@ impl Export {
         shadow: bool,
         status: u16,
     ) -> Vec<Value> {
-        [
+        string_attributes([
             ("hop", self.hop.clone()),
             ("route", route.to_owned()),
             ("upstream", service.to_owned()),
             ("shadow", shadow.to_string()),
             ("status", status.to_string()),
-        ]
-        .into_iter()
-        .map(|(k, v)| json!({"key":k,"value":{"stringValue":v}}))
-        .collect()
+        ])
     }
 
     fn metric_point(
@@ -871,18 +1008,22 @@ mod tests {
         let points = aggregate_points(
             vec![
                 QueuedPoint {
+                    comparison: false,
                     attributes: first.clone(),
                     sum: 1.25,
                 },
                 QueuedPoint {
+                    comparison: false,
                     attributes: second.clone(),
                     sum: 2.5,
                 },
                 QueuedPoint {
+                    comparison: false,
                     attributes: first.clone(),
                     sum: 3.5,
                 },
                 QueuedPoint {
+                    comparison: false,
                     attributes: second.clone(),
                     sum: 0.5,
                 },
@@ -911,7 +1052,7 @@ mod tests {
         let start = std::time::Instant::now();
         let first = export.metric_point("/a", "A", false, 200, start, 1.5);
         let second = export.metric_point("/b", "B", true, 503, start, 2.5);
-        let payload = metric_payload(vec![first.clone(), second.clone()]);
+        let payload = metric_payload(vec![first.clone(), second.clone()], Vec::new());
         assert_eq!(payload["resourceMetrics"].as_array().unwrap().len(), 1);
         let scope = &payload["resourceMetrics"][0]["scopeMetrics"];
         assert_eq!(scope.as_array().unwrap().len(), 1);
