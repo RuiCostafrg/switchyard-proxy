@@ -20,7 +20,7 @@ export DEFAULT_POLICY='{"b_percent":10,"shadow":true}'
 export ROUTES='[{"path":"/orders","method":"POST","policy":{}},{"path":"/orders","prefix":true,"policy":{"b_percent":100}},{"path":"/catalog","policy":{"capture":true}}]'
 ```
 
-Zero serves A, 100 serves B, intermediate values sample each request independently. Shadow means copy to the other service. GET, HEAD and OPTIONS qualify by default. Never mirror to a production writer without isolating its side effects.
+Zero serves A, 100 serves B, intermediate values sample each request independently. The service picked this way is the primary, and its response is always the one sent to the client. Shadow means copy to the other service. The copy never changes or replaces the client response, whether it matches or not. GET, HEAD and OPTIONS qualify by default. Never mirror to a production writer without isolating its side effects.
 
 ## Run
 
@@ -44,12 +44,44 @@ SERVICE_A and SERVICE_B must be HTTP(S) origins without credentials or paths. LI
 | MAX_BODY_BYTES | 1048576 | Buffered request limit, excess returns 413 |
 | MAX_REQUESTS | 64 | Concurrent handlers through upstream headers, excess returns 503 |
 | MAX_SHADOWS | 16 | In-flight mirrors per replica, excess dropped |
+| MAX_COMPARISONS | 16 | In-flight response comparisons per replica, excess skipped |
 
 A shorter shadow deadline frees a MAX_SHADOWS slot by abandoning a slow mirror. It can reduce completed mirrors and connection reuse. Timeout does not guarantee cancellation upstream or undo writes. Observations still report status at headers (504 on timeout before headers). A timeout while draining the body does not change that status.
 
 Responses stream to clients. No automatic failover or redirect following. A failed upstream returns 502, a timeout before headers returns 504. After headers a failed stream terminates. Use an ingress with client timeouts and connection limits. WebSockets, CONNECT, trailers, streaming uploads and URLs requiring normalization are unsupported. Rules use the encoded path and are not an authorization boundary.
 
 `UPSTREAM_MAX_IDLE_PER_HOST` applies only to proxy-to-service clients, not telemetry exporters. It caps connections kept idle for reuse after responses finish; active concurrency is still governed by `MAX_REQUESTS`, so a burst can open more upstream connections while in flight and closes excess connections once they become idle. Later bursts above the cap must open new connections. Lower idle socket retention trades against connection setup on subsequent bursts. Measure against your upstream and traffic before enabling it; this setting targets socket retention, not request latency or process memory.
+
+## Compare responses
+
+Add `compare` to a policy that has `shadow` enabled to check each mirrored response against the primary. `{}` turns it on with no ignored paths.
+
+```sh
+export ROUTES='[{"path":"/catalog","policy":{"shadow":true,"compare":{"ignore":["/updated_at","/items/*/etag"]}}}]'
+export MISMATCH_FIELDS='{"request_id":"trace","path":"url","primary_status":"a","shadow_status":"b","paths":"changed"}'
+```
+
+Status and body are compared, headers are not. If both bodies parse as JSON they are compared by value: key order, whitespace and `1` versus `1.0` do not matter, but array order does. Other bodies must be identical bytes. `ignore` takes JSON Pointers and skips everything below each one. `*` matches one object key or array index. An empty string ignores the whole body, so only the status is compared. Gzip is decoded first. Integers beyond 64 bits are compared as floating point, so very close values can look equal.
+
+Each mismatch writes one JSON event to stdout and, when FLUENT_BIT_URL is set, sends it there. The `access` filter does not apply to it:
+
+```json
+{"event":"response_mismatch","hop":"edge","request_id":"6f1c...","route":"/catalog","method":"GET","path":"/catalog","primary":"A","shadow":"B","primary_status":200,"shadow_status":200,"body_match":false,"paths":["/price"],"paths_truncated":false}
+```
+
+`paths` lists up to 20 differences. An empty string means the whole body. `body_match` is null when the statuses differ but the bodies could not be compared. MISMATCH_FIELDS selects and renames fields like LOG_FIELDS. The query string and body values are left out, but `path` and JSON key names can still be sensitive. To send the bodies as received, name `primary_base64` and `shadow_base64` in MISMATCH_FIELDS. They can contain personal data and make events large, and they are null for a body over MAX_BODY_BYTES.
+
+With OTEL_EXPORTER_OTLP_ENDPOINT set, the delta counter `switchyard.comparisons` adds one point per comparison with the labels `hop`, `route`, `primary`, `result` and `reason`:
+
+| result | reason |
+| --- | --- |
+| match | none |
+| mismatch | body, status, status_and_body |
+| skipped | body_too_large, unsupported_encoding, invalid_encoding, primary_failed, primary_incomplete, shadow_failed, shadow_capacity, comparison_capacity |
+
+Watch the skipped count: those exchanges were not checked. Brotli and zstd bodies that are not byte-identical are skipped.
+
+The client never waits for the shadow or the comparison. Each comparison buffers up to MAX_BODY_BYTES per side until both responses finish, plus decoding and parsing memory. Budget for MAX_COMPARISONS of them. A slow client holds its comparison slot until its download ends. Comparisons still running at shutdown can be lost. Data that changes between the two calls shows up as a mismatch.
 
 ## Observability and replay
 
@@ -147,6 +179,10 @@ Use distinct Kubernetes names, selectors and HPA targets for each copy. Point ch
 The edge replaces X-Request-ID with a random ID. Checkout must propagate that header on outbound calls. Enable TRUST_REQUEST_ID only on private hops restricted to trusted callers. An absent or invalid ID creates a new one. Keep request_id and hop in CAPTURE_FIELDS. LOG_FIELDS also supports hop. IDs never become metric labels.
 
 Group fixtures by request_id, replay the edge request against isolated checkout-next, and stub tax using the matching inner method, target, request and recorded response. For complete pairs record both hops at 100 percent in a controlled test window. Independent failure filters can omit successful dependency calls even when checkout fails. Delivery is best effort. Repeated indistinguishable calls and concurrent retries need application-level ordering information. Isolate shadow workloads so they cannot trigger real dependency writes.
+
+## Tell migrations apart
+
+When several proxies run at once, set a different PROXY_NAME on each, for example `PROXY_NAME=checkout` and `PROXY_NAME=tax`. It becomes the `hop` label on every metric and the `hop` field in every log and fixture, unless LOG_FIELDS, MISMATCH_FIELDS or CAPTURE_FIELDS leaves it out. The default is `edge`. Metric names stay the same, so one dashboard covers all migrations and can filter by `hop`.
 
 ## Rollback dashboard
 

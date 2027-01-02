@@ -47,7 +47,7 @@ jobs:
       - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e
         with:
           tool: cargo-mutants
-      - run: cargo mutants --file src/lib.rs --timeout 60 -- --lib
+      - run: cargo mutants --file src/lib.rs --file src/compare.rs --timeout 60 -- --lib
   container:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
