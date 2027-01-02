@@ -248,21 +248,26 @@ async fn upstream(
 }
 
 fn message(headers: &HeaderMap, body: Vec<u8>) -> Message {
-    let text = |name| Some(headers.get(name)?.to_str().ok()?.to_owned());
-    let pairs = headers.iter();
+    // The proxy records values in the same way.
+    let text = |value: &HeaderValue| String::from_utf8_lossy(value.as_bytes()).into_owned();
     Message {
-        content_type: text(header::CONTENT_TYPE),
-        encoding: text(header::CONTENT_ENCODING),
-        headers: pairs
-            .filter_map(|(name, value)| Some((name.to_string(), value.to_str().ok()?.to_owned())))
+        content_type: headers.get(header::CONTENT_TYPE).map(text),
+        encoding: headers.get(header::CONTENT_ENCODING).map(text),
+        headers: headers
+            .iter()
+            .map(|(name, value)| (name.to_string(), text(value)))
             .collect(),
+        selected: Vec::new(),
         body,
     }
 }
 
 fn add_headers(headers: &mut HeaderMap, message: &Message) {
     for (name, value) in message.all_headers() {
-        if let (Ok(name), Ok(value)) = (name.parse::<HeaderName>(), value.parse::<HeaderValue>()) {
+        if let (Ok(name), Ok(value)) = (
+            name.parse::<HeaderName>(),
+            HeaderValue::from_bytes(value.as_bytes()),
+        ) {
             headers.append(name, value);
         }
     }

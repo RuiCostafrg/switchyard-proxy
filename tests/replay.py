@@ -154,9 +154,14 @@ with process("switchyard-replay", "record", "--out", RECORDINGS, "--redact", "em
             assert status == 200 and json.loads(data)["total"] == amount * 1.2
         assert ask(base + "/old")[0] == 302
         wait_for(lambda: open(RECORDINGS).read().count("\n") == 6)
-        # Bodies that cannot be cleaned, and lines that cannot be replayed, are refused.
+        # A body that cannot be cleaned, and a line that cannot be replayed, are refused.
+        unclean = json.loads(open(RECORDINGS).readline())
+        unclean["response_base64"] = base64.b64encode(b"<p>ana@example.com</p>").decode()
+        unclean["response_encoding"] = None
+        assert ask(f"http://127.0.0.1:{recorder}/", "POST", json.dumps(unclean).encode())[0] == 422
         assert ask(f"http://127.0.0.1:{recorder}/", "POST", b"{}")[0] == 422
 assert "stored 6 recordings" in recording.stderr_text
+assert "cannot redact the response body" in recording.stderr_text
 raw = open(RECORDINGS).read()
 assert stat.S_IMODE(os.stat(RECORDINGS).st_mode) == 0o600
 lines = [json.loads(line) for line in raw.splitlines()]

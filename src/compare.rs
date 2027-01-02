@@ -179,6 +179,9 @@ pub(crate) fn decode<'a>(
 ) -> Result<Cow<'a, [u8]>, &'static str> {
     // HEAD and empty replies can name an encoding without having a body.
     if body.is_empty() || encoding.eq_ignore_ascii_case("identity") {
+        if body.len() > limit {
+            return Err("body_too_large");
+        }
         return Ok(body.into());
     }
     if !encoding.eq_ignore_ascii_case("gzip") {

@@ -155,7 +155,7 @@ export LOG_FIELDS='{"status":"http_code","duration_ms":"latency","upstream":"var
 export CAPTURE_FIELDS='{"status":"code","method":"verb","response_base64":"result"}'
 ```
 
-Field maps are global allowlists from canonical keys to unique output names. Unset means all fields. LOG_FIELDS accepts route, upstream, shadow, status, duration_ms. CAPTURE_FIELDS accepts version, upstream, method, target, request_type, request_encoding, request_headers, request_base64, status, response_type, response_encoding, response_headers, response_base64, recorded_at_ms. `switchyard-replay` needs them all under their own names. Omitted keys are never sent. This controls top-level fields, not redaction inside encoded bodies. Avoid indexing raw bodies in Elasticsearch. Send full fixtures to restricted object storage via a receiver if replay is required.
+Field maps are global allowlists from canonical keys to unique output names. Unset means all fields. LOG_FIELDS accepts route, upstream, shadow, status, duration_ms. CAPTURE_FIELDS accepts request_id, hop, version, upstream, method, target, request_type, request_encoding, request_headers, request_base64, status, response_type, response_encoding, response_headers, response_base64, recorded_at_ms. `switchyard-replay` needs them all under their own names. Omitted keys are never sent. This controls top-level fields, not redaction inside encoded bodies. Avoid indexing raw bodies in Elasticsearch. Send full fixtures to restricted object storage via a receiver if replay is required.
 
 ## Capture both sides of a dependency
 
@@ -212,7 +212,7 @@ FAIL 2 x GET
 40 passed, 2 failed
 ```
 
-It compares the status, the media type, the body (by the rules in [Compare responses](#compare-responses)) and any response headers named in CAPTURE_HEADERS. Upstream calls must match in method, path, query parameters, media type and body. It reports calls that are missing, unexpected or changed, but not a different order. Requests run one at a time, so this is not a load test.
+It compares the status, the media type, the body (by the rules in [Compare responses](#compare-responses)) and any response headers named in CAPTURE_HEADERS. Upstream calls must match in method, path, query parameters, media type, body and the request headers named in CAPTURE_HEADERS of their proxy. It reports calls that are missing, unexpected or changed, but not a different order. Requests run one at a time, so this is not a load test.
 
 Only GET, HEAD and OPTIONS are sent unless you add `--allow-writes`. Never point `--target` at a live system. Credentials are not recorded, so add test ones with `--header 'Authorization: Bearer test'`. See `switchyard-replay --help` for the other options.
 

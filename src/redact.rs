@@ -54,7 +54,11 @@ impl Redactor {
             .is_some_and(|t| crate::replay::media_type(t) == "application/x-www-form-urlencoded");
         let cleaned = if form {
             let text = std::str::from_utf8(&plain).map_err(|e| e.to_string())?;
-            self.pairs(text).into_bytes()
+            let cleaned = self.pairs(text);
+            if cleaned == text {
+                return Ok(());
+            }
+            cleaned.into_bytes()
         } else {
             let original: Value =
                 serde_json::from_slice(&plain).map_err(|_| "not JSON or a form".to_owned())?;
@@ -94,7 +98,12 @@ impl Redactor {
     fn replace(&self, value: &mut Value) {
         match value {
             Value::String(text) => *text = self.token(text),
-            Value::Number(number) => *value = self.number(&number.to_string()).into(),
+            Value::Number(number) => {
+                // 1 and 1.0 are the same JSON number.
+                let text = number.to_string();
+                let text = text.strip_suffix(".0").unwrap_or(&text);
+                *value = self.number(text).into();
+            }
             Value::Object(map) => map.values_mut().for_each(|child| self.replace(child)),
             Value::Array(items) => items.iter_mut().for_each(|item| self.replace(item)),
             Value::Null | Value::Bool(_) => {}
@@ -186,6 +195,10 @@ mod tests {
         assert_ne!(one.token("a"), one.token("b"));
         assert_ne!(one.token("a"), two.token("a"));
         assert_ne!(one.number("1"), one.number("2"));
+        let mut same = json!({"phone": [1, 1.0, 1.5]});
+        one.walk(&mut same);
+        assert_eq!(same["phone"][0], same["phone"][1]);
+        assert_ne!(same["phone"][0], same["phone"][2]);
     }
 
     #[test]
@@ -222,6 +235,13 @@ mod tests {
         out.write_all(br#"{"email":"a@b.c"}"#).unwrap();
         let mut f = fixture("/", "application/json", b"", &out.finish().unwrap());
         f["response_encoding"] = "gzip".into();
+        let form = "application/x-www-form-urlencoded";
+        let mut untouched = fixture("/", form, b"", b"");
+        untouched["request_base64"] = f["response_base64"].clone();
+        untouched["request_encoding"] = "gzip".into();
+        let before = untouched.clone();
+        redactor().fixture(&mut untouched).unwrap();
+        assert_eq!(untouched, before);
         redactor().fixture(&mut f).unwrap();
         assert_eq!(f["response_encoding"], Value::Null);
         assert!(body(&f, "response").starts_with(br#"{"email":"redacted-"#));

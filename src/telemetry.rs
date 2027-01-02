@@ -806,7 +806,7 @@ impl Export {
 fn header_names(raw: &str) -> Vec<String> {
     let names: Vec<String> =
         serde_json::from_str(raw).expect("CAPTURE_HEADERS must be a JSON array of names");
-    names
+    let names: std::collections::BTreeSet<String> = names
         .into_iter()
         .map(|name| {
             let name = name
@@ -824,15 +824,21 @@ fn header_names(raw: &str) -> Vec<String> {
             );
             name.to_string()
         })
-        .collect()
+        .collect();
+    names.into_iter().collect()
 }
 
 /// Selected headers as `[name, value]` pairs, which keeps repeated headers.
+/// A missing header has a null value, so replay notices when one is added.
 fn selected(names: &[String], headers: &HeaderMap) -> Value {
     names
         .iter()
-        .flat_map(|name| headers.get_all(name).iter().map(move |v| (name, v)))
-        .filter_map(|(name, value)| Some(json!([name, value.to_str().ok()?])))
+        .flat_map(|name| {
+            let values = headers.get_all(name).iter();
+            let pairs = values.map(|v| json!([name, String::from_utf8_lossy(v.as_bytes())]));
+            let absent = (!headers.contains_key(name)).then(|| json!([name, null]));
+            pairs.chain(absent).collect::<Vec<_>>()
+        })
         .collect()
 }
 
@@ -974,18 +980,19 @@ pub fn capture_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::HeaderValue;
 
     #[test]
     fn capture_headers_normalize_names_and_keep_repeats() {
-        let names = header_names(r#"["Location","x-tag"]"#);
+        let names = header_names(r#"["X-Tag","Location","x-tag"]"#);
         assert_eq!(names, ["location", "x-tag"]);
         let mut headers = HeaderMap::new();
         headers.append("x-tag", "1".parse().unwrap());
-        headers.append("x-tag", "2".parse().unwrap());
+        headers.append("x-tag", HeaderValue::from_bytes("é".as_bytes()).unwrap());
         headers.append("x-other", "3".parse().unwrap());
         assert_eq!(
             selected(&names, &headers),
-            json!([["x-tag", "1"], ["x-tag", "2"]])
+            json!([["location", null], ["x-tag", "1"], ["x-tag", "é"]])
         );
     }
 

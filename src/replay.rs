@@ -29,9 +29,9 @@ struct Fixture {
     response_base64: String,
     recorded_at_ms: u64,
     #[serde(default)]
-    request_headers: Vec<(String, String)>,
+    request_headers: Vec<(String, Option<String>)>,
     #[serde(default)]
-    response_headers: Vec<(String, String)>,
+    response_headers: Vec<(String, Option<String>)>,
 }
 
 /// A request or response without its first line.
@@ -41,10 +41,35 @@ pub struct Message {
     pub encoding: Option<String>,
     /// Other recorded headers, with lowercase names.
     pub headers: Vec<(String, String)>,
+    /// Names the proxy was told to record, including absent headers.
+    pub selected: Vec<String>,
     pub body: Vec<u8>,
 }
 
 impl Message {
+    fn recorded(
+        content_type: Option<String>,
+        encoding: Option<String>,
+        pairs: Vec<(String, Option<String>)>,
+        body: &str,
+    ) -> Result<Self, String> {
+        let mut selected: Vec<_> = pairs.iter().map(|(name, _)| name.clone()).collect();
+        selected.dedup();
+        let present = |(name, value): (String, Option<String>)| Some((name, value?));
+        Ok(Self {
+            content_type,
+            encoding,
+            headers: pairs.into_iter().filter_map(present).collect(),
+            selected,
+            body: STANDARD.decode(body).map_err(|e| e.to_string())?,
+        })
+    }
+
+    fn values(&self, name: &str) -> Vec<&str> {
+        let same = self.headers.iter().filter(|(n, _)| n == name);
+        same.map(|(_, value)| value.as_str()).collect()
+    }
+
     /// Every header to send with this message.
     pub fn all_headers(&self) -> Vec<(&str, &str)> {
         let fixed = [
@@ -87,20 +112,19 @@ pub fn parse(line: &str) -> Result<Exchange, String> {
     if f.version != 1 {
         return Err(format!("unsupported recording version {}", f.version));
     }
-    let body = |raw: &str| STANDARD.decode(raw).map_err(|e| e.to_string());
     Ok(Exchange {
-        request: Message {
-            content_type: f.request_type,
-            encoding: f.request_encoding,
-            headers: f.request_headers,
-            body: body(&f.request_base64)?,
-        },
-        response: Message {
-            content_type: f.response_type,
-            encoding: f.response_encoding,
-            headers: f.response_headers,
-            body: body(&f.response_base64)?,
-        },
+        request: Message::recorded(
+            f.request_type,
+            f.request_encoding,
+            f.request_headers,
+            &f.request_base64,
+        )?,
+        response: Message::recorded(
+            f.response_type,
+            f.response_encoding,
+            f.response_headers,
+            &f.response_base64,
+        )?,
         id: f.request_id,
         hop: f.hop,
         upstream: f.upstream,
@@ -248,6 +272,13 @@ fn differences(rules: &Compare, kind: &'static str, old: &Message, new: &Message
             ..Default::default()
         }),
     }
+    let changed = old.selected.iter();
+    let changed = changed.filter(|name| old.values(name) != new.values(name));
+    problems.extend(changed.map(|name| Problem {
+        kind: "header",
+        detail: Some(name.clone()),
+        ..Default::default()
+    }));
     problems
 }
 
@@ -328,21 +359,6 @@ impl Session {
                 let compare = rules.compare(&self.entry.hop, &self.entry.target);
                 let old = &self.entry.response;
                 problems.extend(differences(&compare, "body", old, message));
-                let values = |m: &Message, name: &str| -> Vec<String> {
-                    let same = m.headers.iter().filter(|(n, _)| n == name);
-                    same.map(|(_, v)| v.clone()).collect()
-                };
-                let mut names: Vec<_> = old.headers.iter().map(|(name, _)| name).collect();
-                names.dedup();
-                for name in names {
-                    if values(old, name) != values(message, name) {
-                        problems.push(Problem {
-                            kind: "header",
-                            detail: Some(name.clone()),
-                            ..Default::default()
-                        });
-                    }
-                }
             }
         }
         problems.extend(self.problems.iter().cloned());
@@ -485,7 +501,7 @@ mod tests {
             "target": "/a?b=c", "request_type": null, "request_encoding": null,
             "request_base64": "", "status": 302, "response_type": "text/plain",
             "response_encoding": "gzip", "response_base64": "QQ==", "recorded_at_ms": 7,
-            "request_headers": [["accept", "x"]], "response_headers": [["location", "/b"]]
+            "request_headers": [["accept", "x"]], "response_headers": [["etag", null], ["location", "/b"], ["location", "/c"]]
         });
         let e = parse(&line.to_string()).unwrap();
         assert_eq!((e.status, e.at_ms, e.target.as_str()), (302, 7, "/a?b=c"));
@@ -496,9 +512,11 @@ mod tests {
             [
                 ("content-type", "text/plain"),
                 ("content-encoding", "gzip"),
-                ("location", "/b")
+                ("location", "/b"),
+                ("location", "/c")
             ]
         );
+        assert_eq!(e.response.selected, ["etag", "location"]);
         line["response_base64"] = "?".into();
         assert!(parse(&line.to_string()).is_err());
         line["version"] = 2.into();
@@ -575,17 +593,38 @@ mod tests {
     }
 
     #[test]
+    fn recorded_call_headers_must_match() {
+        let mut s = session(&[("/t", "1", "one"), ("/t", "1", "two")]);
+        for ((call, _), value) in s.calls.iter_mut().zip(["a", "b"]) {
+            call.request.headers = vec![("x-version".into(), value.into())];
+            call.request.selected = vec!["x-version".into()];
+        }
+        let rules = Rules::default();
+        let mut sent = message("1");
+        sent.headers = vec![("x-version".into(), "b".into())];
+        let served = s.answer(&rules, "tax", "POST", "/t", &sent);
+        assert_eq!(served.unwrap().response.body, b"two");
+        sent.headers.clear();
+        s.answer(&rules, "tax", "POST", "/t", &sent);
+        assert_eq!(
+            shown(&s, &rules, &good()),
+            ["header, tax POST /t: x-version"]
+        );
+    }
+
+    #[test]
     fn response_differences_are_reported() {
         let mut s = session(&[]);
         s.entry.response.headers = ["location", "x-tag", "x-tag"]
             .map(|n| (n.to_owned(), "1".to_owned()))
             .into();
+        s.entry.response.selected = ["etag", "location", "x-tag"].map(String::from).into();
         let mut other = message("<p>");
         other.content_type = Some("TEXT/html; charset=utf-8".into());
-        other.headers = vec![
-            ("x-tag".into(), "1".into()),
-            ("location".into(), "1".into()),
-        ];
+        // One value of x-tag is gone, etag is new, and date was never recorded.
+        other.headers = ["x-tag", "location", "etag", "date"]
+            .map(|n| (n.to_owned(), "1".to_owned()))
+            .into();
         let rules = Rules::default();
         assert_eq!(
             shown(&s, &rules, &Ok((500, other.clone()))),
@@ -593,6 +632,7 @@ mod tests {
                 "status: 200 became 500",
                 "content type: application/json became text/html",
                 "body at the whole body",
+                "header: etag",
                 "header: x-tag",
             ]
         );
@@ -603,6 +643,7 @@ mod tests {
             [
                 "content type: application/json became none",
                 "not compared: unsupported_encoding",
+                "header: etag",
                 "header: x-tag",
             ]
         );
