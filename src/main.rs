@@ -200,6 +200,9 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Result<Response, St
     let one_shot = app.release_upload_buffers
         && !call.body.is_empty()
         && (!capture || !app.export.captures_request_body());
+    // Shadows never record, so they can release their copy even when the
+    // primary retains the upload for full request capture.
+    let shadow_one_shot = app.release_upload_buffers && !call.body.is_empty();
     if policy.mirror(call.method.as_str(), app.writes)
         && let Ok(slot) = app.shadows.clone().try_acquire_owned()
     {
@@ -211,7 +214,7 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Result<Response, St
         tokio::spawn(async move {
             let _slot = slot;
             let start = std::time::Instant::now();
-            let result = send(&app, copy, 1 - index, one_shot, app.shadow_timeout).await;
+            let result = send(&app, copy, 1 - index, shadow_one_shot, app.shadow_timeout).await;
             app.export
                 .observe(&route, access, 1 - index, true, status(&result), start);
             if let Ok(mut res) = result {

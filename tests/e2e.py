@@ -27,6 +27,8 @@ class Dummy(BaseHTTPRequestHandler):
             response=conn.getresponse()
             body=response.read()
             conn.close()
+        if name == "B" and self.path == "/hold-shadow":
+            assert shadow_release.wait(5)
         if name == "B" and self.path in ("/stall-headers", "/stall-body"):
             if self.path == "/stall-body":
                 self.send_response(200)
@@ -344,6 +346,52 @@ with proxy({"shadow":True}, SHADOW_WRITES="true", RELEASE_UPLOAD_BUFFERS="true")
         assert body == payload and headers["Content-Length"] == "256"
         assert "Transfer-Encoding" not in headers
 print("PASS one-shot binary upload to primary and shadow")
+
+shadow_release = threading.Event()
+try:
+    with proxy({"shadow":True,"capture":True}, SHADOW_WRITES="true", RELEASE_UPLOAD_BUFFERS="true",
+               CAPTURE_URL=collector+"/records", FLUENT_BIT_URL=collector+"/logs",
+               MAX_SHADOWS="1", TOKIO_WORKER_THREADS="1") as call:
+        payload = bytes(range(256)) * 256
+        assert call("/hold-shadow", "POST", iter([payload[:1000], payload[1000:]]))[:2] == (200, b"A" + payload)
+        def records():
+            return [json.loads(data) for name, path, _, data in events
+                    if name == "collector" and path == "/records"]
+        eventually(lambda: any(name == "B" and path == "/hold-shadow" for name, path, _, _ in events))
+        eventually(lambda: len(records()) == 1)
+        record, = records()
+        assert record["method"] == "POST" and record["target"] == "/hold-shadow"
+        assert record["upstream"] == "A" and record["status"] == 200
+        assert base64.b64decode(record["request_base64"]) == payload
+        assert base64.b64decode(record["response_base64"]) == b"A" + payload
+        for name in ("A", "B"):
+            event, = [e for e in events if e[0] == name and e[1] == "/hold-shadow"]
+            assert event[3] == payload
+            assert event[2]["Content-Length"] == str(len(payload))
+            assert "Transfer-Encoding" not in event[2]
+        dropped = bytes(range(255, -1, -1)) * 128
+        assert call("/dropped-shadow", "POST", dropped)[:2] == (200, b"A" + dropped)
+        eventually(lambda: len(records()) == 2)
+        dropped_record, = [r for r in records() if r["target"] == "/dropped-shadow"]
+        assert base64.b64decode(dropped_record["request_base64"]) == dropped
+        assert base64.b64decode(dropped_record["response_base64"]) == b"A" + dropped
+        event, = [e for e in events if e[0] == "A" and e[1] == "/dropped-shadow"]
+        assert event[3] == dropped
+        assert event[2]["Content-Length"] == str(len(dropped))
+        assert "Transfer-Encoding" not in event[2]
+        time.sleep(.1)
+        assert not any(e[0] == "B" and e[1] == "/dropped-shadow" for e in events)
+        shadow_release.set()
+        eventually(lambda: sum(1 for name, path, _, data in events
+                               if name == "collector" and path == "/logs"
+                               and json.loads(data)["shadow"]) == 1)
+        shadow_log, = [json.loads(data) for name, path, _, data in events
+                       if name == "collector" and path == "/logs"
+                       and json.loads(data)["shadow"]]
+        assert shadow_log["status"] == 200 and shadow_log["upstream"] == "B"
+finally:
+    shadow_release.set()
+print("PASS full-capture shadow releases upload independently with matching replay, framing and dropped copies")
 
 for release in ("false", "true"):
     for fields, expected in [
