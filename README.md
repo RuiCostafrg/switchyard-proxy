@@ -146,14 +146,14 @@ livenessProbe:
 ## Docker and Kubernetes
 
 ```sh
-docker pull ghcr.io/ruicostafrg/switchyard-proxy@sha256:9fd65c22add6936746a2fa720ee799cd13e50256e94c211eda34ca59c36c8c16
+docker pull ghcr.io/ruicostafrg/switchyard-proxy@sha256:16483ed9a3b1d0d87d3c236eafb3241d42ca713b120a150cb417f71999490a67
 
 # Build and test locally
 docker build -t switchyard:ci .
 bash tests/container.sh   # Linux host network, ports 19080 to 19082
 ```
 
-The runtime is distroless Debian with glibc and a numeric non-root user. Rust does not require a separate runtime installation. The manual Publish tested image workflow checks main CI, builds and smoke-tests the image and publishes to GHCR with the full Git SHA. The [Kubernetes example](deploy/kubernetes.yaml) pins the public image built from [ec139c7](https://github.com/RuiCostafrg/switchyard-proxy/actions/runs/53294166023) by digest and selects Linux AMD64 nodes. Set both origins to real service DNS names and apply to a staging namespace first. The HPA requires Metrics Server. Probes check the listener, not upstream availability.
+The runtime is distroless Debian with glibc and a numeric non-root user. Rust does not require a separate runtime installation. The manual Publish tested image workflow checks main CI, builds and smoke-tests the image and publishes to GHCR with the full Git SHA. The [Kubernetes example](deploy/kubernetes.yaml) pins the public image built from [e113a87](https://github.com/RuiCostafrg/switchyard-proxy/actions/runs/53307337837) by digest and selects Linux AMD64 nodes. Set both origins to real service DNS names and apply to a staging namespace first. The HPA requires Metrics Server. Probes use the [health endpoints](#health-endpoints), which do not check upstream availability. CI deploys this example to a throwaway [kind](https://kind.sigs.k8s.io) cluster with two dummy services (`tests/kubernetes.sh`).
 
 ```sh
 kubectl apply -f deploy/kubernetes.yaml
