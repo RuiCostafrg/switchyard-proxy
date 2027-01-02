@@ -61,9 +61,9 @@ export ROUTES='[{"path":"/catalog","policy":{"shadow":true,"compare":{"ignore":[
 export MISMATCH_FIELDS='{"request_id":"trace","path":"url","primary_status":"a","shadow_status":"b","paths":"changed"}'
 ```
 
-Status and body are compared, headers are not. If both bodies parse as JSON they are compared by value: key order, whitespace and `1` versus `1.0` do not matter, but array order does. Other bodies must be identical bytes. `ignore` takes JSON Pointers and skips everything below each one. `*` matches one object key or array index. Gzip is decoded first. Integers beyond 64 bits are compared as floating point, so very close values can look equal.
+Status and body are compared, headers are not. If both bodies parse as JSON they are compared by value: key order, whitespace and `1` versus `1.0` do not matter, but array order does. Other bodies must be identical bytes. `ignore` takes JSON Pointers and skips everything below each one. `*` matches one object key or array index. An empty string ignores the whole body, so only the status is compared. Gzip is decoded first. Integers beyond 64 bits are compared as floating point, so very close values can look equal.
 
-Each mismatch writes one JSON event to stdout and FLUENT_BIT_URL. The `access` filter does not apply to it:
+Each mismatch writes one JSON event to stdout and, when FLUENT_BIT_URL is set, sends it there. The `access` filter does not apply to it:
 
 ```json
 {"event":"response_mismatch","hop":"edge","request_id":"6f1c...","route":"/catalog","method":"GET","path":"/catalog","primary":"A","shadow":"B","primary_status":200,"shadow_status":200,"body_match":false,"paths":["/price"],"paths_truncated":false}
@@ -179,6 +179,10 @@ Use distinct Kubernetes names, selectors and HPA targets for each copy. Point ch
 The edge replaces X-Request-ID with a random ID. Checkout must propagate that header on outbound calls. Enable TRUST_REQUEST_ID only on private hops restricted to trusted callers. An absent or invalid ID creates a new one. Keep request_id and hop in CAPTURE_FIELDS. LOG_FIELDS also supports hop. IDs never become metric labels.
 
 Group fixtures by request_id, replay the edge request against isolated checkout-next, and stub tax using the matching inner method, target, request and recorded response. For complete pairs record both hops at 100 percent in a controlled test window. Independent failure filters can omit successful dependency calls even when checkout fails. Delivery is best effort. Repeated indistinguishable calls and concurrent retries need application-level ordering information. Isolate shadow workloads so they cannot trigger real dependency writes.
+
+## Tell migrations apart
+
+When several proxies run at once, set a different PROXY_NAME on each, for example `PROXY_NAME=checkout` and `PROXY_NAME=tax`. It becomes the `hop` label on every metric and the `hop` field in every log and fixture, unless LOG_FIELDS, MISMATCH_FIELDS or CAPTURE_FIELDS leaves it out. The default is `edge`. Metric names stay the same, so one dashboard covers all migrations and can filter by `hop`.
 
 ## Rollback dashboard
 

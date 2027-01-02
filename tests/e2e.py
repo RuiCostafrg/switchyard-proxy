@@ -1625,8 +1625,8 @@ with proxy(comparing, **sinks) as call:
         call("/truncated")
     except http.client.IncompleteRead:
         pass
-    eventually(lambda: sum(comparison_exports()[1].values()) == 1)
-    assert {key[2] for key in comparison_exports()[1]} == {"skipped"}
+    # A body cut short of its declared length is never compared.
+    compared(skipped_primary_incomplete=1)
 # /slow delays only B, so the client must not wait for the comparison.
 for limit, reason in (("MAX_SHADOWS", "shadow_capacity"), ("MAX_COMPARISONS", "comparison_capacity")):
     with proxy(comparing, **sinks, **{limit: "1"}) as call:

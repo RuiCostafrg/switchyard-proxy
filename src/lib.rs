@@ -211,6 +211,12 @@ mod tests {
             (r#"{"shadow":true,"compare":{}}"#, true),
             (r#"{"shadow":true,"compare":{"ignore":["/a/*/b"]}}"#, true),
             (r#"{"shadow":true,"compare":{"ignore":["/a","b"]}}"#, false),
+            (
+                r#"{"shadow":true,"compare":{"ignore":["","/a~0b~1c"]}}"#,
+                true,
+            ),
+            (r#"{"shadow":true,"compare":{"ignore":["/a~2"]}}"#, false),
+            (r#"{"shadow":true,"compare":{"ignore":["/a~0b~"]}}"#, false),
             (r#"{"shadow":true,"compare":{"typo":[]}}"#, false),
             (r#"{"compare":{}}"#, false),
         ] {

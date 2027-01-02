@@ -34,7 +34,11 @@ pub enum Outcome {
 
 impl Compare {
     pub(crate) fn invalid(&self) -> bool {
-        self.ignore.iter().any(|p| !p.starts_with('/'))
+        self.ignore.iter().any(|p| {
+            // The empty pointer skips the whole body, leaving the status check.
+            let absolute = p.is_empty() || p.starts_with('/');
+            !absolute || p.split('~').skip(1).any(|s| !s.starts_with(['0', '1']))
+        })
     }
 
     /// `limit` bounds each body after decompression.
@@ -70,17 +74,17 @@ impl Compare {
         let (Some(a), Some(b)) = (&primary.body, &shadow.body) else {
             return Err("body_too_large");
         };
-        if a == b && primary.encoding == shadow.encoding {
+        if a == b && encoding(primary).eq_ignore_ascii_case(encoding(shadow)) {
             return Ok(Vec::new());
         }
-        let a = decode(a, primary.encoding.as_deref(), limit)?;
-        let b = decode(b, shadow.encoding.as_deref(), limit)?;
+        let a = decode(a, encoding(primary), limit)?;
+        let b = decode(b, encoding(shadow), limit)?;
         let mut found = Vec::new();
         if a != b {
             match (serde_json::from_slice(&a), serde_json::from_slice(&b)) {
                 (Ok(a), Ok(b)) => self.walk(&a, &b, &mut String::new(), &mut found),
                 // The empty pointer names the whole body.
-                _ => found.push(String::new()),
+                _ => self.report("", &mut found),
             }
         }
         Ok(found)
@@ -140,22 +144,29 @@ impl Compare {
     }
 }
 
+fn encoding(reply: &Reply) -> &str {
+    reply.encoding.as_deref().unwrap_or("identity").trim()
+}
+
 fn same_scalar(a: &Value, b: &Value) -> bool {
     match (a, b) {
-        // 1 and 1.0 are the same JSON number. Keep integers exact.
+        // 1 and 1.0 are the same JSON number. Compare as integers, because
+        // converting a large integer to a float would round it.
         (Value::Number(x), Value::Number(y)) if x.is_f64() != y.is_f64() => {
-            x.as_f64() == y.as_f64()
+            integer(x) == integer(y)
         }
         _ => a == b,
     }
 }
 
-fn decode<'a>(
-    body: &'a [u8],
-    encoding: Option<&str>,
-    limit: usize,
-) -> Result<Cow<'a, [u8]>, &'static str> {
-    let encoding = encoding.unwrap_or("identity").trim();
+fn integer(number: &serde_json::Number) -> Option<i128> {
+    number.as_i128().or_else(|| {
+        let float = number.as_f64()?;
+        (float.fract() == 0.0).then_some(float as i128)
+    })
+}
+
+fn decode<'a>(body: &'a [u8], encoding: &str, limit: usize) -> Result<Cow<'a, [u8]>, &'static str> {
     // HEAD and empty replies can name an encoding without having a body.
     if body.is_empty() || encoding.eq_ignore_ascii_case("identity") {
         return Ok(body.into());
@@ -165,7 +176,7 @@ fn decode<'a>(
     }
     let mut decoded = Vec::new();
     flate2::read::MultiGzDecoder::new(body)
-        .take(limit as u64 + 1)
+        .take((limit as u64).saturating_add(1))
         .read_to_end(&mut decoded)
         .map_err(|_| "invalid_encoding")?;
     if decoded.len() > limit {
@@ -241,6 +252,8 @@ mod tests {
             (r#"{"a":1}"#, r#"{"a":"1"}"#, &["/a"]),
             (r#"{"a":1}"#, r#"{"a":1.5}"#, &["/a"]),
             ("9007199254740993", "9007199254740992", &[""]),
+            ("9007199254740993", "9007199254740992.0", &[""]),
+            ("1.5", "2.5", &[""]),
             ("{}", "[]", &[""]),
             ("{}", "oops", &[""]),
             ("one", "two", &[""]),
@@ -262,6 +275,8 @@ mod tests {
             mismatch(&["/at/s"])
         );
         assert_eq!(check(&["/at", "/items"], a, b), Outcome::Match);
+        assert_eq!(check(&[""], a, b), Outcome::Match);
+        assert_eq!(check(&[""], "one", "two"), Outcome::Match);
         // Sharing a name prefix is not the same path.
         assert_eq!(
             check(&["/a"], r#"{"ab":1}"#, r#"{"ab":2}"#),
@@ -350,7 +365,7 @@ mod tests {
             Outcome::Skipped("unsupported_encoding")
         );
         for (a, b) in [
-            (named("br", b"one"), named("br", b"one")),
+            (named("br", b"one"), named("BR", b"one")),
             (named("br", b""), reply(200, b"")),
             (named("identity", b"x"), reply(200, b"x")),
         ] {
