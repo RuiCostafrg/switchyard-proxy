@@ -6,10 +6,18 @@ use axum::{
     extract::{Request, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
+    routing::get,
     serve::{Listener, ListenerExt},
 };
 use reqwest::{Client, Url};
-use std::{env, sync::Arc, time::Duration};
+use std::{
+    env,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use switchyard_proxy::{Routes, compare::Outcome};
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -325,6 +333,23 @@ fn downstream(
     })
 }
 
+/// Kubernetes probes. They never call the upstreams: an upstream outage must not
+/// restart the proxy or take every replica out of service.
+fn health(draining: Arc<AtomicBool>) -> Router {
+    Router::new()
+        .route("/livez", get(|| async { "ok\n" }))
+        .route(
+            "/readyz",
+            get(move || async move {
+                if draining.load(Ordering::Relaxed) {
+                    (StatusCode::SERVICE_UNAVAILABLE, "shutting down\n")
+                } else {
+                    (StatusCode::OK, "ok\n")
+                }
+            }),
+        )
+}
+
 async fn shutdown() {
     #[cfg(unix)]
     {
@@ -378,6 +403,15 @@ async fn main() {
     let listener = TcpListener::bind(setting("LISTEN", "0.0.0.0:8080"))
         .await
         .unwrap();
+    let draining = Arc::new(AtomicBool::new(false));
+    // Bound after the proxy listener, so a ready answer means it accepts traffic.
+    if let Ok(address) = env::var("HEALTH_LISTEN") {
+        let probes = TcpListener::bind(address)
+            .await
+            .expect("cannot bind HEALTH_LISTEN");
+        let router = health(draining.clone());
+        tokio::spawn(async move { axum::serve(probes, router).await });
+    }
     let export_drain = env::var("EXPORT_DRAIN_MS").ok().map(|value| {
         (
             timeout_ms("EXPORT_DRAIN_MS", &value),
@@ -386,7 +420,10 @@ async fn main() {
     });
     let router = Router::new().fallback(proxy).with_state(Arc::new(app));
     axum::serve(downstream(listener, nodelay), router)
-        .with_graceful_shutdown(shutdown())
+        .with_graceful_shutdown(async move {
+            shutdown().await;
+            draining.store(true, Ordering::Relaxed);
+        })
         .await
         .unwrap();
     if let Some((budget, drain)) = export_drain {
