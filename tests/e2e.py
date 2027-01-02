@@ -141,6 +141,7 @@ def proxy(policy=None, routes=None, stdout=None, stderr=None, release_on_termina
         eventually(ready)
         events.clear()
         request.address=f"127.0.0.1:{port}"
+        request.terminate = proc.terminate
         yield request
     finally:
         proc.terminate()
@@ -163,6 +164,32 @@ with proxy() as call:
     assert "X-Hop" not in headers and "X-Switchyard-Shadow" not in headers
     assert call("/redirect")[0] == 302
 print("PASS forwarding, bytes, query, repeated headers, redirect, hop headers")
+
+def probe(port, path):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+    conn.request("GET", path)
+    status = conn.getresponse().status
+    conn.close()
+    return status
+
+with socket.socket() as sock:
+    sock.bind(("127.0.0.1", 0))
+    health_port = sock.getsockname()[1]
+with proxy({"b_percent": 100}, HEALTH_LISTEN=f"127.0.0.1:{health_port}",
+           SERVICE_A="http://127.0.0.1:1") as call:
+    eventually(lambda: socket.socket().connect_ex(("127.0.0.1", health_port)) == 0)
+    assert [probe(health_port, p) for p in ("/livez", "/readyz", "/other")] == [200, 200, 404]
+    # Probes never reach an upstream, and the proxy port still forwards these paths.
+    assert events == []
+    assert call("/readyz")[:2] == (200, b"B")
+    with ThreadPoolExecutor(1) as pool:
+        slow = pool.submit(call, "/slow")
+        eventually(lambda: any(p == "/slow" for _, p, *_ in events))
+        call.terminate()
+        eventually(lambda: probe(health_port, "/readyz") == 503)
+        assert probe(health_port, "/livez") == 200
+        assert slow.result()[:2] == (200, b"B")
+print("PASS health endpoints, upstream outage and readiness during shutdown")
 
 with proxy({"b_percent":100, "shadow":True}, [
     {"path":"/a", "prefix":True,"policy":{}},
