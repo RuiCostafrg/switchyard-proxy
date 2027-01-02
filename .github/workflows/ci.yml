@@ -57,6 +57,7 @@ jobs:
           persist-credentials: false
       - run: docker build -t switchyard:ci .
       - run: bash tests/container.sh
+      - run: bash tests/kubernetes.sh
   # The required check. It passes only when every job above passed.
   linux:
     needs: [test, mutants, container]
