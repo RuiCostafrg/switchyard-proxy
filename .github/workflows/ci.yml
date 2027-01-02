@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02
+      - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e
         with:
           tool: cargo-audit,cargo-llvm-cov
       - name: Validate GitHub workflows
@@ -44,7 +44,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02
+      - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e
         with:
           tool: cargo-mutants
       - run: cargo mutants --file src/lib.rs --file src/compare.rs --timeout 60 -- --lib
