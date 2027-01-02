@@ -122,14 +122,14 @@ Set `OFFLOAD_LARGE_CAPTURES=true` to move Base64 encoding and JSON serialization
 ## Docker and Kubernetes
 
 ```sh
-docker pull ghcr.io/ruicostafrg/switchyard-proxy@sha256:1e360f8b01cb6369e7a93e7af110a18ff4c0ab9a4de9fc13caa84f2d759a6226
+docker pull ghcr.io/ruicostafrg/switchyard-proxy@sha256:9fd65c22add6936746a2fa720ee799cd13e50256e94c211eda34ca59c36c8c16
 
 # Build and test locally
 docker build -t switchyard:ci .
 bash tests/container.sh   # Linux host network, ports 19080 and 19081
 ```
 
-The runtime is distroless Debian with glibc and a numeric non-root user. Rust does not require a separate runtime installation. The manual Publish tested image workflow checks main CI, builds and smoke-tests the image and publishes to GHCR with the full Git SHA. The [Kubernetes example](deploy/kubernetes.yaml) pins the public image built from [e48b268](https://github.com/RuiCostafrg/switchyard-proxy/actions/runs/51905326789) by digest and selects Linux AMD64 nodes. Set both origins to real service DNS names and apply to a staging namespace first. The HPA requires Metrics Server. Probes check the listener, not upstream availability.
+The runtime is distroless Debian with glibc and a numeric non-root user. Rust does not require a separate runtime installation. The manual Publish tested image workflow checks main CI, builds and smoke-tests the image and publishes to GHCR with the full Git SHA. The [Kubernetes example](deploy/kubernetes.yaml) pins the public image built from [ec139c7](https://github.com/RuiCostafrg/switchyard-proxy/actions/runs/53294166023) by digest and selects Linux AMD64 nodes. Set both origins to real service DNS names and apply to a staging namespace first. The HPA requires Metrics Server. Probes check the listener, not upstream availability.
 
 ```sh
 kubectl apply -f deploy/kubernetes.yaml

@@ -26,7 +26,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: proxy
-          image: ghcr.io/ruicostafrg/switchyard-proxy@sha256:1e360f8b01cb6369e7a93e7af110a18ff4c0ab9a4de9fc13caa84f2d759a6226
+          image: ghcr.io/ruicostafrg/switchyard-proxy@sha256:9fd65c22add6936746a2fa720ee799cd13e50256e94c211eda34ca59c36c8c16
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
