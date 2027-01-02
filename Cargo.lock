@@ -1019,7 +1019,7 @@ name = "switchyard-proxy"
 version = "0.1.0"
 dependencies = [
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "flate2",
  "futures-util",
  "rand 0.9.5",
