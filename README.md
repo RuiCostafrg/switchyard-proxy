@@ -46,6 +46,7 @@ SERVICE_A and SERVICE_B must be HTTP(S) origins without credentials or paths. LI
 | MAX_REQUESTS | 64 | Concurrent handlers through upstream headers, excess returns 503 |
 | MAX_SHADOWS | 16 | In-flight mirrors per replica, excess dropped |
 | MAX_COMPARISONS | 16 | In-flight response comparisons per replica, excess skipped |
+| HEALTH_LISTEN | unset | Optional address for the health endpoints, for example `0.0.0.0:8081`. Unset serves none. |
 
 A shorter shadow deadline frees a MAX_SHADOWS slot by abandoning a slow mirror. It can reduce completed mirrors and connection reuse. Timeout does not guarantee cancellation upstream or undo writes. Observations still report status at headers (504 on timeout before headers). A timeout while draining the body does not change that status.
 
@@ -120,6 +121,28 @@ Set `MAX_CAPTURE_EXPORTS` to a positive integer below `MAX_EXPORTS` to limit con
 
 Set `OFFLOAD_LARGE_CAPTURES=true` to move Base64 encoding and JSON serialization to Tokio’s blocking pool when selected request and response bodies total at least 2 MiB. The default is false. This can reduce delays for other requests while a large capture finishes, but delivery can take longer. Each job holds a MAX_EXPORTS slot from admission through delivery. Preparation time is outside the three-second HTTP timeout. Concurrent encoders can increase CPU and memory use.
 
+## Health endpoints
+
+Set `HEALTH_LISTEN=0.0.0.0:8081` to serve Kubernetes probes on their own port. The proxy port keeps forwarding every path, including `/livez` and `/readyz`, to your services.
+
+| Path | Answer |
+| --- | --- |
+| /livez | 200 while the process can answer |
+| /readyz | 200 while the proxy accepts traffic, 503 once shutdown starts |
+
+Neither endpoint checks SERVICE_A or SERVICE_B. An upstream outage would otherwise restart the proxy or take every replica out of service at once. Keep this port inside the cluster.
+
+```yaml
+ports:
+  - name: health
+    containerPort: 8081
+readinessProbe:
+  httpGet: { path: /readyz, port: health }
+livenessProbe:
+  httpGet: { path: /livez, port: health }
+  timeoutSeconds: 3
+```
+
 ## Docker and Kubernetes
 
 ```sh
@@ -127,7 +150,7 @@ docker pull ghcr.io/ruicostafrg/switchyard-proxy@sha256:9fd65c22add6936746a2fa72
 
 # Build and test locally
 docker build -t switchyard:ci .
-bash tests/container.sh   # Linux host network, ports 19080 and 19081
+bash tests/container.sh   # Linux host network, ports 19080 to 19082
 ```
 
 The runtime is distroless Debian with glibc and a numeric non-root user. Rust does not require a separate runtime installation. The manual Publish tested image workflow checks main CI, builds and smoke-tests the image and publishes to GHCR with the full Git SHA. The [Kubernetes example](deploy/kubernetes.yaml) pins the public image built from [ec139c7](https://github.com/RuiCostafrg/switchyard-proxy/actions/runs/53294166023) by digest and selects Linux AMD64 nodes. Set both origins to real service DNS names and apply to a staging namespace first. The HPA requires Metrics Server. Probes check the listener, not upstream availability.
